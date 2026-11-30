@@ -8,6 +8,8 @@ typedef struct {
     int  poll_interval;
     int  connection_mode;  /* 0=http (default), 1=tcp */
     int  tcp_port;         /* default 9090 */
+    char work_dir[256];
+    int  kill_port;
 } worker_config_t;
 
 int config_load(const char *path, worker_config_t *cfg);

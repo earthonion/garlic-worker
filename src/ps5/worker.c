@@ -123,7 +123,6 @@ static void worker_self_update(worker_config_t *cfg) {
     /* unreached */
 }
 
-#define WORK_BASE      "/data/garlic/work"
 #define KEYSTONE_SIZE  0x400
 
 static int account_id_to_sfo_bytes(const char *hex, uint8_t out[8]) {
@@ -1832,7 +1831,7 @@ static int process_keyset(worker_config_t *cfg, const char *job_id,
 #define CLEANUP_INTERVAL 25  /* Run periodic cleanup every N jobs */
 
 void worker_loop(worker_config_t *cfg) {
-    mkdir_p(WORK_BASE);
+    mkdir_p(cfg->work_dir);
 
     garlic_log("[Garlic] Worker loop started (poll every %ds)\n", cfg->poll_interval);
 
@@ -1914,7 +1913,7 @@ void worker_loop(worker_config_t *cfg) {
 
         /* Create work directory */
         char work_dir[MAX_PATH_LEN];
-        snprintf(work_dir, sizeof(work_dir), "%s/%.8s", WORK_BASE, job_id);
+        snprintf(work_dir, sizeof(work_dir), "%s/%.8s", cfg->work_dir, job_id);
         mkdir_p(work_dir);
 
         /* Dispatch. PS5 worker handles both PS5 and PS4 jobs natively via
@@ -1970,7 +1969,7 @@ void worker_loop(worker_config_t *cfg) {
 /* ── TCP direct-connect worker loop ────────────────────────────── */
 
 void worker_loop_tcp(worker_config_t *cfg) {
-    mkdir_p(WORK_BASE);
+    mkdir_p(cfg->work_dir);
 
     g_transport_mode = 1;
     tcp_conn_t conn;
@@ -2056,7 +2055,7 @@ void worker_loop_tcp(worker_config_t *cfg) {
             g_last_error[0] = '\0';
 
             char work_dir[MAX_PATH_LEN];
-            snprintf(work_dir, sizeof(work_dir), "%s/%.8s", WORK_BASE, job_id);
+            snprintf(work_dir, sizeof(work_dir), "%s/%.8s", cfg->work_dir, job_id);
             mkdir_p(work_dir);
 
             int result = -1;

@@ -68,7 +68,7 @@ int main(void) {
     config_load("/data/garlic/config.ini", &cfg);
 
     /* Start kill switch listener */
-    killswitch_start(8088);
+    killswitch_start(cfg.kill_port);
 
     /* Start worker loop (never returns) */
     if (cfg.connection_mode == 1) {

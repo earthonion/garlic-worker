@@ -40,6 +40,8 @@ int config_load(const char *path, worker_config_t *cfg) {
     cfg->poll_interval = 60;
     cfg->connection_mode = 0;  /* http */
     cfg->tcp_port = 42069;
+    snprintf(cfg->work_dir, sizeof(cfg->work_dir), "/data/garlic/work");
+    cfg->kill_port = 8088;
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
@@ -91,6 +93,10 @@ int config_load(const char *path, worker_config_t *cfg) {
             }
             else if (strcmp(key, "tcpPort") == 0)
                 cfg->tcp_port = atoi(val);
+            else if (strcmp(key, "workDir") == 0)
+                snprintf(cfg->work_dir, sizeof(cfg->work_dir), "%s", val);
+            else if (strcmp(key, "killPort") == 0)
+                cfg->kill_port = atoi(val);
         }
         line = nl ? nl + 1 : NULL;
     }
