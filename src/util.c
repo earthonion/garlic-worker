@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <errno.h>
 #include <sys/types.h>
 
@@ -35,6 +36,8 @@ void delete_recursive(const char *path) {
 int copy_file(const char *src, const char *dst) {
     int sfd = open(src, O_RDONLY);
     if (sfd < 0) return -1;
+    struct stat st;
+    int have_stat = (fstat(sfd, &st) == 0);
     int dfd = open(dst, O_CREAT | O_WRONLY, 0777);
     if (dfd < 0) { close(sfd); return -2; }
     char buf[BUF_SIZE];
@@ -50,10 +53,18 @@ int copy_file(const char *src, const char *dst) {
         total += n;
     }
     if (n < 0 || ftruncate(dfd, total) < 0) { close(sfd); close(dfd); return -4; }
-    fsync(dfd);
     /* Force mode 0777 regardless of umask — the game verifies save file mode
      * and flags 0775 (world-write stripped by default umask=022) as corrupt. */
     fchmod(dfd, 0777);
+    if (have_stat && st.st_mtime > 0) {
+        struct timeval tv[2];
+        tv[0].tv_sec = st.st_atime > 0 ? st.st_atime : st.st_mtime;
+        tv[0].tv_usec = 0;
+        tv[1].tv_sec = st.st_mtime;
+        tv[1].tv_usec = 0;
+        (void)futimes(dfd, tv);
+    }
+    fsync(dfd);
     close(sfd);
     close(dfd);
     return 0;
