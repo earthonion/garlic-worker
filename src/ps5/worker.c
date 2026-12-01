@@ -35,6 +35,18 @@
 /* Forward decl */
 static void worker_self_update(worker_config_t *cfg);
 
+static int version_at_least(const char *current, const char *required) {
+    int current_major = 0, current_minor = 0, current_patch = 0;
+    int required_major = 0, required_minor = 0, required_patch = 0;
+    if (sscanf(current, "v%d.%d.%d", &current_major, &current_minor, &current_patch) != 3)
+        return 0;
+    if (sscanf(required, "%d.%d.%d", &required_major, &required_minor, &required_patch) != 3)
+        return 0;
+    if (current_major != required_major) return current_major > required_major;
+    if (current_minor != required_minor) return current_minor > required_minor;
+    return current_patch >= required_patch;
+}
+
 /* Download the latest garlic-worker ELF from the server, pipe it into the
  * local elfldr on 127.0.0.1:9021, then SIGKILL ourselves. If any step
  * fails we log and return so the caller can back off and retry.
@@ -2025,6 +2037,16 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             if (save_workers < 0) save_workers = 0;
             if (save_workers > 4) save_workers = 4;
             cfg->save_workers = save_workers;
+        }
+        char latest_version[32] = {0};
+        json_get_string(resp, "latest_version", latest_version, sizeof(latest_version));
+        if (latest_version[0] && !version_at_least(WORKER_VERSION, latest_version)) {
+            garlic_log("[TCP] Server requires worker %s (current %s); updating\n",
+                       latest_version, WORKER_VERSION);
+            worker_self_update(cfg);
+            tcp_disconnect(&conn);
+            sleep(5);
+            continue;
         }
 
         garlic_log("[TCP] Authenticated (save workers=%d)\n", cfg->save_workers);
