@@ -22,16 +22,28 @@
 
 /* ── Globals ───────────────────────────────────────────────────── */
 PprCreateFn g_pprCreate = NULL;
-static int g_mounted = 0;
-static int g_mount_handle = -1;
-static char g_local_copy[MAX_PATH_LEN] = {0};
+static _Thread_local int g_mounted = 0;
+static _Thread_local int g_mount_handle = -1;
+static _Thread_local char g_local_copy[MAX_PATH_LEN] = {0};
+static _Thread_local char g_mount_point[64] = "/data/garlic_mnt";
+static _Thread_local int g_worker_index = 0;
+
+#define GARLIC_MOUNT_POINT (g_mount_point)
+
+void save_set_mount_point(int worker_index) {
+    g_worker_index = worker_index;
+    snprintf(g_mount_point, sizeof(g_mount_point), "/data/garlic_mnt_w%d", worker_index);
+    mkdir(g_mount_point, 0777);
+}
+
+int save_worker_id(void) { return g_worker_index; }
 
 /* Real param.sfo recovered from PS5PARAM blob (cached per mount) */
-static uint8_t g_mount_real_sfo[0x8000];
-static uint32_t g_mount_real_sfo_len = 0;
-int g_ps5param_last_read_size = -1;
-int g_ps5param_last_ioctl_result = 0;
-int g_ps5param_last_ioctl_errno = 0;
+static _Thread_local uint8_t g_mount_real_sfo[0x8000];
+static _Thread_local uint32_t g_mount_real_sfo_len = 0;
+_Thread_local int g_ps5param_last_read_size = -1;
+_Thread_local int g_ps5param_last_ioctl_result = 0;
+_Thread_local int g_ps5param_last_ioctl_errno = 0;
 
 /* ── Init ──────────────────────────────────────────────────────── */
 void savedata_init(void) {
@@ -94,7 +106,7 @@ int save_mount(const char *save_path) {
     basename = basename ? basename + 1 : save_path;
 
     if (!is_on_data) {
-        snprintf(g_local_copy, sizeof(g_local_copy), "/data/save_files/%s", basename);
+        snprintf(g_local_copy, sizeof(g_local_copy), "/data/save_files/%d-%s", g_worker_index, basename);
         garlic_log("[Garlic] Copying %s -> %s\n", save_path, g_local_copy);
         if (copy_file(save_path, g_local_copy) < 0) {
             garlic_log("[Garlic] Copy failed (errno %d)\n", errno);
@@ -624,12 +636,17 @@ void save_periodic_cleanup(void) {
     g_mounted = 0;
     g_mount_handle = -1;
 
-    /* Clean up any leftover temp files in /data/save_files/ */
+    /* Clean up only this worker's temporary files. */
+    char copy_prefix[16], work_prefix[24];
+    snprintf(copy_prefix, sizeof(copy_prefix), "%d-", g_worker_index);
+    snprintf(work_prefix, sizeof(work_prefix), "_work_%d_", g_worker_index);
     DIR *d = opendir("/data/save_files");
     if (d) {
         struct dirent *ent;
         while ((ent = readdir(d))) {
             if (ent->d_name[0] == '.') continue;
+            if (strncmp(ent->d_name, copy_prefix, strlen(copy_prefix)) != 0 &&
+                strncmp(ent->d_name, work_prefix, strlen(work_prefix)) != 0) continue;
             char fp[MAX_PATH_LEN];
             snprintf(fp, sizeof(fp), "/data/save_files/%s", ent->d_name);
             unlink(fp);
@@ -654,7 +671,7 @@ static void ps5param_elevate(void) {
     setuid(0);
 }
 
-static char g_ps5param_error[512];
+static _Thread_local char g_ps5param_error[512];
 
 const char *ps5param_error(void) { return g_ps5param_error; }
 void ps5param_clear_error(void) { g_ps5param_error[0] = 0; }
@@ -695,7 +712,7 @@ static int ps5param_ioctl(const char *img, void *blob, int write) {
     static const char *const devices[] = {
         "/dev/pfsctl", "/dev/pfsmgr", "/dev/devpfs.ctl", "/dev/pfs", "/dev/pfsctldev"
     };
-    static int preferred_device = 4;
+    static _Thread_local int preferred_device = 4;
     int last_error = 0;
     int soft_ok = 0;
 
@@ -748,7 +765,7 @@ static int ps5param_ioctl(const char *img, void *blob, int write) {
 
 int ps5param_read_sfo(const char *img, uint8_t *sfo, uint32_t sfomax) {
     if (!img || !img[0] || !sfo || sfomax < 20) return -1;
-    static uint8_t blob[0x8000];
+    static _Thread_local uint8_t blob[0x8000];
     ps5param_elevate();
     int r = ps5param_ioctl(img, blob, 0);
     if (r < 0)
@@ -776,7 +793,7 @@ int ps5param_write_sfo(const char *img, const uint8_t *sfo, uint32_t sz) {
     if (!img || !img[0] || !sfo || sz < 20 || sz > 0x8000 - 20 ||
         !sfo_bytes_valid(sfo, sz))
         return -1;
-    static uint8_t blob[0x8000];
+    static _Thread_local uint8_t blob[0x8000];
     memset(blob, 0, sizeof(blob));
     uint64_t magic = 0x4D41524150355350ULL;
     uint32_t ver = 0, off = 20;
@@ -791,7 +808,7 @@ int ps5param_write_sfo(const char *img, const uint8_t *sfo, uint32_t sz) {
     if (r < 0)
         return r;
 
-    static uint8_t check[0x8000];
+    static _Thread_local uint8_t check[0x8000];
     int read_size = ps5param_read_sfo(img, check, sizeof(check));
     g_ps5param_last_read_size = read_size;
     if (read_size < 0)
@@ -835,7 +852,7 @@ int sfo_all_zero_file(const char *path) {
 }
 
 int ps5param_export_blob(const char *img, const char *dest) {
-    static uint8_t blob[0x8000];
+    static _Thread_local uint8_t blob[0x8000];
     int sfd = open(img, O_RDONLY);
     if (sfd < 0) return -1;
     ssize_t nr = pread(sfd, blob, sizeof(blob), 0xC00);
@@ -855,7 +872,7 @@ int ps5param_export_blob(const char *img, const char *dest) {
 }
 
 int ps5param_restore_blob(const char *img, const char *sidecar) {
-    static uint8_t blob[0x8000];
+    static _Thread_local uint8_t blob[0x8000];
     int sfd = open(sidecar, O_RDONLY);
     if (sfd < 0) return -1;
     ssize_t nr = read(sfd, blob, sizeof(blob));

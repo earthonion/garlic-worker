@@ -256,7 +256,7 @@ static int legacy_verify_physical_sfo(const char *image, const uint8_t *sfo, uin
     }
     uint8_t check[CMP_PS5PARAM_BLOB_BYTES];
     char path[MAX_PATH_LEN];
-    snprintf(path, sizeof(path), "%s/sce_sys/param.sfo", GARLIC_MOUNT_POINT);
+    snprintf(path, sizeof(path), "%s/sce_sys/param.sfo", save_get_mount_point());
     int n = read_sfo_file(path, check, sizeof(check) - CMP_PS5PARAM_HEADER_BYTES);
     int ok = n == (int)size && !memcmp(check, sfo, size);
     /* Even a comparison failure must release the native mount. A failed

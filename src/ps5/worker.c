@@ -689,8 +689,8 @@ static int process_ppr_derive(worker_config_t *cfg, const char *job_id,
     return 0;
 }
 
-static uint8_t g_regen_source_sfo[0x8000];
-static uint32_t g_regen_source_sfo_len;
+static _Thread_local uint8_t g_regen_source_sfo[0x8000];
+static _Thread_local uint32_t g_regen_source_sfo_len;
 
 static int validate_copied_files(const char *src, const char *dst,
                                  const char *src_base, const char *dst_base,
@@ -1072,7 +1072,7 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     }
 
     char img_path[MAX_PATH_LEN];
-    snprintf(img_path, sizeof(img_path), "/data/save_files/_work_%s", savename);
+    snprintf(img_path, sizeof(img_path), "/data/save_files/_work_%d_%s", save_worker_id(), savename);
     uint8_t original_key[0x20] = {0};
     int has_original_key = 0;
     {
@@ -2020,12 +2020,18 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             sleep(30);
             continue;
         }
+        int save_workers = 0;
+        if (json_get_int(resp, "save_workers", &save_workers) == 1) {
+            if (save_workers < 0) save_workers = 0;
+            if (save_workers > 4) save_workers = 4;
+            cfg->save_workers = save_workers;
+        }
 
-        garlic_log("[TCP] Authenticated\n");
+        garlic_log("[TCP] Authenticated (save workers=%d)\n", cfg->save_workers);
         backoff = 2;
 
         while (conn.connected) {
-            const char *ready_msg = worker_index == 0
+            const char *ready_msg = worker_index < cfg->save_workers
                 ? "{\"type\":\"ready\"}"
                 : "{\"type\":\"ready\",\"operations\":[\"ppr_derive\"]}";
             if (tcp_send_msg(&conn, ready_msg) < 0) break;
@@ -2061,6 +2067,7 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             char work_dir[MAX_PATH_LEN];
             snprintf(work_dir, sizeof(work_dir), "%s/%.8s", cfg->work_dir, job_id);
             mkdir_p(work_dir);
+            save_set_mount_point(worker_index);
 
             int result = -1;
             if (strcmp(operation, "ppr_derive") == 0)

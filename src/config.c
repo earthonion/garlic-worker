@@ -43,6 +43,7 @@ int config_load(const char *path, worker_config_t *cfg) {
     snprintf(cfg->work_dir, sizeof(cfg->work_dir), "/data/garlic/work");
     cfg->kill_port = 8088;
     cfg->concurrent_workers = 4;
+    cfg->save_workers = 4;
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
