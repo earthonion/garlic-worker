@@ -10,6 +10,7 @@ typedef struct {
     int  tcp_port;         /* default 9090 */
     char work_dir[256];
     int  kill_port;
+    int  concurrent_workers;
 } worker_config_t;
 
 int config_load(const char *path, worker_config_t *cfg);

@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/ioctl.h>
+#include <pthread.h>
 #include <ps5/kernel.h>
 
 #include "worker.h"
@@ -163,12 +164,12 @@ static int patch_sfo_account_bytes(uint8_t *sfo, size_t size, const uint8_t acco
 
 /* ── Transport mode (0=HTTP, 1=TCP) ────────────────────────────── */
 
-static int g_transport_mode = 0;
-static tcp_conn_t *g_tcp = NULL;
+static _Thread_local int g_transport_mode = 0;
+static _Thread_local tcp_conn_t *g_tcp = NULL;
 
 /* ── Worker API helpers ────────────────────────────────────────── */
 
-static char g_last_error[2048];
+static _Thread_local char g_last_error[2048];
 
 static void worker_log(worker_config_t *cfg, const char *job_id,
                        const char *level, const char *msg) {
@@ -1968,7 +1969,7 @@ void worker_loop(worker_config_t *cfg) {
 
 /* ── TCP direct-connect worker loop ────────────────────────────── */
 
-void worker_loop_tcp(worker_config_t *cfg) {
+static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
     mkdir_p(cfg->work_dir);
 
     g_transport_mode = 1;
@@ -1978,7 +1979,7 @@ void worker_loop_tcp(worker_config_t *cfg) {
     int backoff = 2;
     int jobs_since_cleanup = 0;
 
-    garlic_log("[TCP] Worker loop started (server %s:%d)\n",
+    garlic_log("[TCP] Worker %d loop started (server %s:%d)\n", worker_index,
                cfg->server_host, cfg->tcp_port);
 
     while (1) {
@@ -2024,7 +2025,10 @@ void worker_loop_tcp(worker_config_t *cfg) {
         backoff = 2;
 
         while (conn.connected) {
-            if (tcp_send_msg(&conn, "{\"type\":\"ready\"}") < 0) break;
+            const char *ready_msg = worker_index == 0
+                ? "{\"type\":\"ready\"}"
+                : "{\"type\":\"ready\",\"operations\":[\"ppr_derive\"]}";
+            if (tcp_send_msg(&conn, ready_msg) < 0) break;
 
             if (tcp_recv_msg(&conn, resp, sizeof(resp)) < 0) {
                 garlic_log("[TCP] Connection lost while waiting\n");
@@ -2104,4 +2108,39 @@ void worker_loop_tcp(worker_config_t *cfg) {
         sleep(backoff);
         if (backoff < 60) backoff *= 2;
     }
+}
+
+
+typedef struct {
+    worker_config_t cfg;
+    int index;
+} tcp_thread_args_t;
+
+static void *worker_tcp_thread(void *opaque) {
+    tcp_thread_args_t *args = opaque;
+    char work_dir[MAX_PATH_LEN];
+    snprintf(work_dir, sizeof(work_dir), "%s/thread%d", args->cfg.work_dir, args->index);
+    snprintf(args->cfg.work_dir, sizeof(args->cfg.work_dir), "%s", work_dir);
+    worker_tcp_connection(&args->cfg, args->index);
+    free(args);
+    return NULL;
+}
+
+void worker_loop_tcp(worker_config_t *cfg) {
+    int count = cfg->concurrent_workers;
+    if (count < 1) count = 1;
+    if (count > 8) count = 8;
+    for (int index = 1; index < count; ++index) {
+        tcp_thread_args_t *args = calloc(1, sizeof(*args));
+        if (!args) continue;
+        args->cfg = *cfg;
+        args->index = index;
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, worker_tcp_thread, args) == 0) {
+            pthread_detach(thread);
+        } else {
+            free(args);
+        }
+    }
+    worker_tcp_connection(cfg, 0);
 }
