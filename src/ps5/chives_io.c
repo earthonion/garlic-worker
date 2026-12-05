@@ -30,6 +30,11 @@ int chives_verify_created(const char *image, const chives_geometry_t *expected) 
                (unsigned long long)actual.version, actual.block_size_bytes,
                (unsigned long long)actual.block_count, actual.mode_raw,
                actual.backup_header_count);
+    garlic_log("[Garlic] Created PFS file size=%llu expected=%llu fs_ext=%x/%x backup=%u/%u\n",
+               (unsigned long long)actual.original_image_size_bytes,
+               (unsigned long long)expected->original_image_size_bytes,
+               actual.fs_ext, expected->fs_ext, actual.backup_header_count,
+               expected->backup_header_count);
     if (actual.version != expected->version ||
         actual.block_size_bytes != expected->block_size_bytes ||
         actual.block_count != expected->block_count ||
@@ -89,7 +94,7 @@ int chives_sfo_geometry(const char *base, chives_geometry_t *geometry) {
     snprintf(path, sizeof(path), "%s/sce_sys/param.sfo", base);
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
-    static uint8_t sfo[0x8000];
+    static _Thread_local uint8_t sfo[0x8000];
     struct stat st;
     size_t size = 0;
     int ok = fstat(fd, &st) == 0 && st.st_size >= 20 && st.st_size <= (off_t)sizeof(sfo);
@@ -206,7 +211,7 @@ int chives_write_export(const char *image, const char *mount, const char *dest,
     if (chives_read_image(image, &geometry) < 0) return -1;
     char sfo_path[MAX_PATH_LEN];
     snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", mount);
-    static uint8_t sfo[0x8000];
+    static _Thread_local uint8_t sfo[0x8000];
     int sfo_size = read_effective_param_sfo(sfo_path, sfo, sizeof(sfo), NULL);
     if (sfo_size < 0) sfo_size = 0;
 

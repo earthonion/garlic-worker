@@ -35,7 +35,7 @@ typedef struct {
     uint8_t sealed_key[CMP_PFS_SEALED_KEY_BYTES];
     chives_geometry_t geometry;
 } legacy_creation_t;
-static legacy_creation_t g_legacy_creation;
+static _Thread_local legacy_creation_t g_legacy_creation;
 static void legacy_creation_clear(void) {
     memset(&g_legacy_creation, 0, sizeof(g_legacy_creation));
 }

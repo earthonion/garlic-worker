@@ -713,7 +713,7 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
     mkdir(result_dir, 0777);
 
     /* Find save files without exhausting the worker thread's stack. */
-    static char saves[64][MAX_PATH_LEN];
+    static _Thread_local char saves[64][MAX_PATH_LEN];
     int save_count = find_save_files(files_dir, saves, 64);
     if (save_count == 0) {
         worker_log(cfg, job_id, "ERROR", "No save files found");
@@ -794,7 +794,7 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
             return -1;
         }
         if (!detect_is_ps4(data_path)) {
-            static uint8_t real_sfo[0x8000];
+            static _Thread_local uint8_t real_sfo[0x8000];
             int real_sfo_len = read_effective_param_sfo(sfo_path, real_sfo, sizeof(real_sfo), NULL);
             if (real_sfo_len > 0) {
                 char result_sfo[MAX_PATH_LEN];
@@ -851,7 +851,7 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
 static int sfo_format_is_ps4(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    static uint8_t buf[0x8000];
+    static _Thread_local uint8_t buf[0x8000];
     ssize_t size = read(fd, buf, sizeof(buf));
     close(fd);
     if (size < 20 || buf[0] != 0 || buf[1] != 'P' || buf[2] != 'S' || buf[3] != 'F') return -1;
@@ -958,7 +958,7 @@ static int verify_physical_sfo(const char *image_path, const uint8_t *key,
     snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo",
              save_get_mount_point());
     int fd = open(sfo_path, O_RDONLY);
-    static uint8_t actual[0x8000];
+    static _Thread_local uint8_t actual[0x8000];
     ssize_t actual_len = fd >= 0 ? read(fd, actual, sizeof(actual)) : -1;
     if (fd >= 0)
         close(fd);
@@ -1145,7 +1145,7 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
     if (has_chives) {
         char check_path[MAX_PATH_LEN];
         snprintf(check_path, sizeof(check_path), "%s/sce_sys/param.sfo", files_dir);
-        static uint8_t check_sfo[0x8000];
+        static _Thread_local uint8_t check_sfo[0x8000];
         int check_len = read_effective_param_sfo(check_path, check_sfo, sizeof(check_sfo), NULL);
         physical_sfo = check_len > 0 && garlic_legacy_sfo_matches(&original_geometry, check_sfo, check_len);
         if (original_geometry.fs_ext) {
