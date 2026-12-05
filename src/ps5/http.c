@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <pthread.h>
 
 #include "http.h"
 #include "json.h"
@@ -26,11 +27,15 @@ int sceNetResolverDestroy(int rid);
 int sceNetPoolDestroy(int poolid);
 
 static int g_net_pool = -1;
+static pthread_mutex_t g_net_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void net_init_once(void) {
-    if (g_net_pool >= 0) return;
-    sceNetInit();
-    g_net_pool = sceNetPoolCreate("garlic", 16 * 1024, 0);
+    pthread_mutex_lock(&g_net_init_mutex);
+    if (g_net_pool < 0) {
+        sceNetInit();
+        g_net_pool = sceNetPoolCreate("garlic", 16 * 1024, 0);
+    }
+    pthread_mutex_unlock(&g_net_init_mutex);
 }
 
 static in_addr_t resolve_host(const char *host) {

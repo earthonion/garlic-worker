@@ -75,7 +75,7 @@ int main(void) {
         notify("Garlic Worker started (TCP %s:%d)", cfg.server_host, cfg.tcp_port);
         worker_loop_tcp(&cfg);
     } else {
-        notify("Garlic Worker started (%s:%d)", cfg.server_host, cfg.server_port);
+        notify("Garlic Worker started (%s:%d, HTTP x%d)", cfg.server_host, cfg.server_port, cfg.http_workers);
         worker_loop(&cfg);
     }
 

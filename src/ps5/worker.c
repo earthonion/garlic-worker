@@ -182,6 +182,7 @@ static _Thread_local tcp_conn_t *g_tcp = NULL;
 /* ── Worker API helpers ────────────────────────────────────────── */
 
 static _Thread_local char g_last_error[2048];
+static pthread_mutex_t g_ppr_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void worker_log(worker_config_t *cfg, const char *job_id,
                        const char *level, const char *msg) {
@@ -199,8 +200,11 @@ static void worker_log(worker_config_t *cfg, const char *job_id,
         snprintf(path, sizeof(path), "/api/worker/jobs/%s/log", job_id);
         char body[4096];
         snprintf(body, sizeof(body), "{\"level\":\"%s\",\"msg\":\"%s\"}", level, msg);
-        http_response_t resp;
-        http_post_json(cfg->server_host, cfg->server_port, path, body, cfg->worker_key, &resp);
+        http_response_t *resp = calloc(1, sizeof(*resp));
+        if (resp) {
+            http_post_json(cfg->server_host, cfg->server_port, path, body, cfg->worker_key, resp);
+            free(resp);
+        }
     }
 }
 
@@ -235,8 +239,11 @@ static void worker_set_status(worker_config_t *cfg, const char *job_id,
             snprintf(body, sizeof(body), "{\"status\":\"%s\",\"error\":\"%s\"}", status, error);
         else
             snprintf(body, sizeof(body), "{\"status\":\"%s\"}", status);
-        http_response_t resp;
-        http_post_json(cfg->server_host, cfg->server_port, path, body, cfg->worker_key, &resp);
+        http_response_t *resp = calloc(1, sizeof(*resp));
+        if (resp) {
+            http_post_json(cfg->server_host, cfg->server_port, path, body, cfg->worker_key, resp);
+            free(resp);
+        }
     }
 }
 
@@ -263,26 +270,6 @@ static int flatten_single_save_directory(const char *files_dir, char *save_name,
         if (chives_size > 0 && !preferred[0])
             json_get_string(chives_json, "save_directory", preferred, sizeof(preferred));
     }
-    if (!preferred[0]) {
-        DIR *root = opendir(files_dir);
-        if (root) {
-            struct dirent *ent;
-            while ((ent = readdir(root))) {
-                if (ent->d_name[0] == '.') continue;
-                char nested_chives[MAX_PATH_LEN];
-                snprintf(nested_chives, sizeof(nested_chives), "%s/%s/chives.json", files_dir, ent->d_name);
-                if (access(nested_chives, F_OK) == 0) {
-                    if (preferred[0]) {
-                        closedir(root);
-                        return -1;
-                    }
-                    snprintf(preferred, sizeof(preferred), "%s", ent->d_name);
-                }
-            }
-            closedir(root);
-        }
-    }
-
     for (;;) {
         DIR *root = opendir(files_dir);
         if (!root) return -1;
@@ -1843,10 +1830,14 @@ static int process_keyset(worker_config_t *cfg, const char *job_id,
 
 #define CLEANUP_INTERVAL 25  /* Run periodic cleanup every N jobs */
 
-void worker_loop(worker_config_t *cfg) {
+static void worker_http_connection(worker_config_t *cfg, int worker_index) {
+    char thread_work_dir[MAX_PATH_LEN];
+    snprintf(thread_work_dir, sizeof(thread_work_dir), "%s/thread%d", cfg->work_dir, worker_index);
+    snprintf(cfg->work_dir, sizeof(cfg->work_dir), "%s", thread_work_dir);
+    save_set_mount_point(worker_index);
     mkdir_p(cfg->work_dir);
 
-    garlic_log("[Garlic] Worker loop started (poll every %ds)\n", cfg->poll_interval);
+    garlic_log("[Garlic] HTTP worker %d loop started (poll every %ds)\n", worker_index, cfg->poll_interval);
 
     int jobs_since_cleanup = 0;
 
@@ -1860,41 +1851,49 @@ void worker_loop(worker_config_t *cfg) {
     int next_platform_idx = 0;
 
     while (1) {
-        http_response_t resp;
+        http_response_t *resp = calloc(1, sizeof(*resp));
+        if (!resp) {
+            sleep(cfg->poll_interval);
+            continue;
+        }
         const char *poll_path = poll_paths[next_platform_idx];
         int rc = http_get(cfg->server_host, cfg->server_port,
-                          poll_path, cfg->worker_key, &resp);
+                          poll_path, cfg->worker_key, resp);
 
         if (rc < 0) {
             garlic_log("[Garlic] Server unreachable, retrying in %ds\n", cfg->poll_interval);
+            free(resp);
             sleep(cfg->poll_interval);
             continue;
         }
 
-        if (resp.status == 204 || resp.status == 404) {
+        if (resp->status == 204 || resp->status == 404) {
             /* No jobs for this platform — try the other platform on next tick.
              * Sleep only after we've polled BOTH and gotten nothing. */
+            free(resp);
             next_platform_idx = (next_platform_idx + 1) % 2;
             if (next_platform_idx == 0) sleep(cfg->poll_interval);
             continue;
         }
 
-        if (resp.status == 426) {
+        if (resp->status == 426) {
             /* Server says we're below MIN_WORKER_VERSION. Self-update:
              * download the latest ELF from /api/worker/update, pipe it into
              * local elfldr on 127.0.0.1:9021, then SIGKILL ourselves. The
              * new binary elfldr just loaded takes over from here. */
             garlic_log("[Garlic] Server rejected worker as outdated (426). "
-                       "Body: %.200s\n", resp.body);
+                       "Body: %.200s\n", resp->body);
+            free(resp);
             worker_self_update(cfg);
             /* If self_update returned we couldn't update; back off and retry */
             sleep(cfg->poll_interval * 4);
             continue;
         }
 
-        if (resp.status != 200) {
+        if (resp->status != 200) {
             garlic_log("[Garlic] Unexpected status %d from /next (%s)\n",
-                       resp.status, poll_path);
+                       resp->status, poll_path);
+            free(resp);
             next_platform_idx = (next_platform_idx + 1) % 2;
             if (next_platform_idx == 0) sleep(cfg->poll_interval);
             continue;
@@ -1908,9 +1907,10 @@ void worker_loop(worker_config_t *cfg) {
 
         /* Parse job */
         char job_id[64] = {0}, operation[32] = {0}, params[8192] = {0};
-        json_get_string(resp.body, "id", job_id, sizeof(job_id));
-        json_get_string(resp.body, "operation", operation, sizeof(operation));
-        json_get_object(resp.body, "params", params, sizeof(params));
+        json_get_string(resp->body, "id", job_id, sizeof(job_id));
+        json_get_string(resp->body, "operation", operation, sizeof(operation));
+        json_get_object(resp->body, "params", params, sizeof(params));
+        free(resp);
 
         if (!job_id[0] || !operation[0]) {
             garlic_log("[Garlic] Invalid job response\n");
@@ -1933,8 +1933,11 @@ void worker_loop(worker_config_t *cfg) {
          * /dev/pfsmgr (mount, decrypt + encrypt both formats). */
         int is_ps4_job = (job_platform_idx != 0); /* job came from ps4 queue */
         int result = -1;
-        if (strcmp(operation, "ppr_derive") == 0)
+        if (strcmp(operation, "ppr_derive") == 0) {
+            pthread_mutex_lock(&g_ppr_mutex);
             result = process_ppr_derive(cfg, job_id, params, work_dir);
+            pthread_mutex_unlock(&g_ppr_mutex);
+        }
         else if (strcmp(operation, "decrypt") == 0)
             result = process_decrypt(cfg, job_id, params, work_dir);
         else if (strcmp(operation, "encrypt") == 0 || strcmp(operation, "createsave") == 0)
@@ -1977,6 +1980,42 @@ void worker_loop(worker_config_t *cfg) {
 
         sleep(2); /* Brief pause before next poll */
     }
+}
+
+typedef struct {
+    worker_config_t cfg;
+    int index;
+} http_thread_args_t;
+
+static void *worker_http_thread(void *opaque) {
+    http_thread_args_t *args = opaque;
+    worker_http_connection(&args->cfg, args->index);
+    free(args);
+    return NULL;
+}
+
+void worker_loop(worker_config_t *cfg) {
+    int count = cfg->http_workers;
+    if (count < 1) count = 1;
+    if (count > 8) count = 8;
+    garlic_log("[Garlic] Starting %d HTTP worker connection(s)\n", count);
+    for (int index = 1; index < count; ++index) {
+        http_thread_args_t *args = calloc(1, sizeof(*args));
+        if (!args) continue;
+        args->cfg = *cfg;
+        args->index = index;
+        pthread_t thread;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+        if (pthread_create(&thread, &attr, worker_http_thread, args) == 0) {
+            pthread_detach(thread);
+        } else {
+            free(args);
+        }
+        pthread_attr_destroy(&attr);
+    }
+    worker_http_connection(cfg, 0);
 }
 
 /* ── TCP direct-connect worker loop ────────────────────────────── */
@@ -2033,7 +2072,7 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             continue;
         }
         int save_workers = 0;
-        if (json_get_int(resp, "save_workers", &save_workers) == 1) {
+        if (json_get_int(resp, "save_workers", &save_workers) == 0) {
             if (save_workers < 0) save_workers = 0;
             if (save_workers > 4) save_workers = 4;
             cfg->save_workers = save_workers;
@@ -2092,8 +2131,11 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             save_set_mount_point(worker_index);
 
             int result = -1;
-            if (strcmp(operation, "ppr_derive") == 0)
+            if (strcmp(operation, "ppr_derive") == 0) {
+                pthread_mutex_lock(&g_ppr_mutex);
                 result = process_ppr_derive(cfg, job_id, params, work_dir);
+                pthread_mutex_unlock(&g_ppr_mutex);
+            }
             else if (strcmp(operation, "decrypt") == 0)
                 result = process_decrypt(cfg, job_id, params, work_dir);
             else if (strcmp(operation, "encrypt") == 0 || strcmp(operation, "createsave") == 0)

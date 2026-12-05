@@ -23,7 +23,8 @@ static int config_create_default(const char *path, worker_config_t *cfg) {
         "serverHost=%s\n"
         "serverPort=%d\n"
         "workerKey=%s\n"
-        "pollInterval=%d\n",
+        "pollInterval=%d\n"
+        "httpConcurrentWorkers=1\n",
         cfg->server_host, cfg->server_port, cfg->worker_key, cfg->poll_interval);
     write(fd, buf, n);
     close(fd);
@@ -43,6 +44,7 @@ int config_load(const char *path, worker_config_t *cfg) {
     snprintf(cfg->work_dir, sizeof(cfg->work_dir), "/data/garlic/work");
     cfg->kill_port = 8088;
     cfg->concurrent_workers = 4;
+    cfg->http_workers = 1;
     cfg->save_workers = 4;
 
     int fd = open(path, O_RDONLY);
@@ -103,6 +105,12 @@ int config_load(const char *path, worker_config_t *cfg) {
                 cfg->concurrent_workers = atoi(val);
                 if (cfg->concurrent_workers < 1) cfg->concurrent_workers = 1;
                 if (cfg->concurrent_workers > 8) cfg->concurrent_workers = 8;
+                cfg->http_workers = cfg->concurrent_workers;
+            }
+            else if (strcmp(key, "httpConcurrentWorkers") == 0) {
+                cfg->http_workers = atoi(val);
+                if (cfg->http_workers < 1) cfg->http_workers = 1;
+                if (cfg->http_workers > 8) cfg->http_workers = 8;
             }
         }
         line = nl ? nl + 1 : NULL;

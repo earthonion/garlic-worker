@@ -11,6 +11,7 @@ typedef struct {
     char work_dir[256];
     int  kill_port;
     int  concurrent_workers;
+    int  http_workers;
     int  save_workers;
 } worker_config_t;
 
