@@ -31,7 +31,7 @@ static void log_write(const char *buf, int n) {
         write(g_log_fd, buf, n);
     for (int i = 0; i < LOG_MAX_CLIENTS; i++) {
         if (g_clients[i] < 0) continue;
-        if (send(g_clients[i], buf, n, 0) < 0) {
+        if (send(g_clients[i], buf, n, MSG_DONTWAIT) < 0) {
             close(g_clients[i]);
             g_clients[i] = -1;
         }
@@ -103,7 +103,6 @@ static void *log_stream_thread(void *arg) {
     while (1) {
         int cli = accept(srv, NULL, NULL);
         if (cli < 0) continue;
-        fcntl(cli, F_SETFL, O_NONBLOCK);
         pthread_mutex_lock(&g_log_mutex);
         int slot = -1;
         for (int i = 0; i < LOG_MAX_CLIENTS; i++) {
@@ -126,6 +125,10 @@ static void *log_stream_thread(void *arg) {
 
 void log_stream_start(int port) {
     pthread_t tid;
-    pthread_create(&tid, NULL, log_stream_thread, (void *)(intptr_t)port);
+    int error = pthread_create(&tid, NULL, log_stream_thread, (void *)(intptr_t)port);
+    if (error != 0) {
+        garlic_log("[Garlic] Warning: could not start log stream (error %d)\n", error);
+        return;
+    }
     pthread_detach(tid);
 }

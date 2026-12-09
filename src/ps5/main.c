@@ -62,7 +62,6 @@ int main(void) {
 
     /* Initialize file logging */
     log_init();
-    log_stream_start(9089);
 
     /* Load config */
     worker_config_t cfg;
@@ -74,9 +73,11 @@ int main(void) {
     /* Start worker loop (never returns) */
     if (cfg.connection_mode == 1) {
         notify("Garlic Worker started (TCP %s:%d)", cfg.server_host, cfg.tcp_port);
+        log_stream_start(9089);
         worker_loop_tcp(&cfg);
     } else {
         notify("Garlic Worker started (%s:%d, HTTP x%d)", cfg.server_host, cfg.server_port, cfg.http_workers);
+        log_stream_start(9089);
         worker_loop(&cfg);
     }
 
