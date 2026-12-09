@@ -20,7 +20,8 @@
 #define LOG_MAX_CLIENTS 8
 
 static int g_log_fd = -1;
-static int g_clients[LOG_MAX_CLIENTS];
+/* garlic_log() runs before log_init() during savedata_init(). */
+static int g_clients[LOG_MAX_CLIENTS] = {-1, -1, -1, -1, -1, -1, -1, -1};
 static char g_last_message[4096];
 static unsigned g_repeat_count = 0;
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
