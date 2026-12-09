@@ -72,7 +72,8 @@ int copy_file(const char *src, const char *dst) {
 
 int copy_dir_recursive(const char *src, const char *dst) {
     umask(0);
-    mkdir(dst, 0777);
+    if (mkdir(dst, 0777) < 0 && errno != EEXIST)
+        fprintf(stderr, "[_copy_pfs_recursive] mkdir %s failed (errno=%d)\n", dst, errno);
     DIR *d = opendir(src);
     if (!d) return -1;
 
@@ -143,7 +144,8 @@ static pfs_metadata_t pfs_metadata_for_path(const char *relpath,
 static int _copy_pfs_recursive(const char *src, const char *dst,
                                 const char *src_base, int preserve_sce_sys,
                                 const chives_geometry_t *geometry) {
-    mkdir(dst, 0777);
+    if (mkdir(dst, 0777) < 0 && errno != EEXIST)
+        fprintf(stderr, "[_copy_pfs_recursive] mkdir %s failed (errno=%d)\n", dst, errno);
     DIR *d = opendir(src);
     if (!d) return -1;
 
@@ -167,6 +169,7 @@ static int _copy_pfs_recursive(const char *src, const char *dst,
             r = _copy_pfs_recursive(sp, dp, src_base, preserve_sce_sys, geometry);
         } else {
             int fd = open(dp, O_CREAT | O_TRUNC, 0777);
+            if (fd < 0) fprintf(stderr, "[_copy_pfs_recursive] open %s failed (errno=%d)\n", dp, errno);
             if (fd >= 0) close(fd);
             r = copy_file(sp, dp);
         }

@@ -61,6 +61,13 @@ void savedata_init(void) {
     memset(&u0, 0, sizeof(u0));
     sceFsInitUmountSaveDataOpt(&u0);
     sceFsUmountSaveData(&u0, GARLIC_MOUNT_POINT, 0, 0);
+    for (int worker_index = 0; worker_index < 8; worker_index++) {
+        char stale_mount[64];
+        snprintf(stale_mount, sizeof(stale_mount), "/data/garlic_mnt_w%d", worker_index);
+        memset(&u0, 0, sizeof(u0));
+        sceFsInitUmountSaveDataOpt(&u0);
+        sceFsUmountSaveData(&u0, stale_mount, 0, 0);
+    }
 
     mkdir(GARLIC_MOUNT_POINT, 0777);
     mkdir("/data/save_files", 0777);

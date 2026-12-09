@@ -974,15 +974,148 @@ static int verify_physical_sfo(const char *image_path, const uint8_t *key,
     return 0;
 }
 
+static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
+                                  const char *params, const char *work_dir,
+                                  int is_ps4_job, int files_staged,
+                                  int skip_upload, const char *forced_savename);
+
+static int process_encrypt_multi(worker_config_t *cfg, const char *job_id,
+                                 const char *params, const char *work_dir,
+                                 int is_ps4_job) {
+    worker_log(cfg, job_id, "INFO", "Downloading multi-save files...");
+    if (worker_download_files(cfg, job_id, work_dir, NULL, 0) < 0) {
+        worker_log(cfg, job_id, "ERROR", "Failed to download files");
+        return -1;
+    }
+
+    char files_dir[MAX_PATH_LEN];
+    snprintf(files_dir, sizeof(files_dir), "%s/files", work_dir);
+    char result_dir[MAX_PATH_LEN];
+    snprintf(result_dir, sizeof(result_dir), "%s/result", work_dir);
+    mkdir(result_dir, 0777);
+
+    DIR *root = opendir(files_dir);
+    if (!root) {
+        worker_log(cfg, job_id, "ERROR", "Cannot open multi-save input");
+        return -1;
+    }
+    int processed = 0;
+    struct dirent *ent;
+    while ((ent = readdir(root))) {
+        if (ent->d_name[0] == '.' || strcmp(ent->d_name, "__MACOSX") == 0) continue;
+        char source[MAX_PATH_LEN];
+        snprintf(source, sizeof(source), "%s/%s", files_dir, ent->d_name);
+        struct stat source_st;
+        if (stat(source, &source_st) < 0 || !S_ISDIR(source_st.st_mode)) continue;
+        char marker[MAX_PATH_LEN];
+        snprintf(marker, sizeof(marker), "%s/sce_sys", source);
+        int is_save = access(marker, F_OK) == 0;
+        snprintf(marker, sizeof(marker), "%s/chives.json", source);
+        is_save = is_save || access(marker, F_OK) == 0;
+        snprintf(marker, sizeof(marker), "%s/PS5IMAGE", source);
+        is_save = is_save || access(marker, F_OK) == 0;
+        if (!is_save) continue;
+
+        char stage[MAX_PATH_LEN];
+        snprintf(stage, sizeof(stage), "%s/multi-%d", work_dir, processed);
+        mkdir(stage, 0777);
+        char staged_files[MAX_PATH_LEN];
+        snprintf(staged_files, sizeof(staged_files), "%s/files", stage);
+        if (rename(source, staged_files) < 0) {
+            closedir(root);
+            worker_logf(cfg, job_id, "ERROR", "Failed to stage save %s", ent->d_name);
+            return -1;
+        }
+
+        char savename[256] = {0};
+        chives_geometry_t geometry;
+        if (chives_read_file(staged_files, &geometry) > 0 && geometry.encrypted_name[0]) {
+            snprintf(savename, sizeof(savename), "%s", geometry.encrypted_name);
+        } else {
+            const char *name = ent->d_name;
+            if (strncmp(name, "sdimg_", 6) == 0) name += 6;
+            snprintf(savename, sizeof(savename), "%s", name);
+        }
+        worker_logf(cfg, job_id, "INFO", "Encrypting %s (%d)...", savename, processed + 1);
+        if (process_encrypt_single(cfg, job_id, params, stage, is_ps4_job, 1, 1, savename) < 0) {
+            closedir(root);
+            return -1;
+        }
+
+        char staged_result[MAX_PATH_LEN];
+        snprintf(staged_result, sizeof(staged_result), "%s/result", stage);
+        DIR *result = opendir(staged_result);
+        if (!result) {
+            closedir(root);
+            worker_log(cfg, job_id, "ERROR", "Missing per-save result");
+            return -1;
+        }
+        struct dirent *output;
+        while ((output = readdir(result))) {
+            if (output->d_name[0] == '.') continue;
+            char output_path[MAX_PATH_LEN];
+            snprintf(output_path, sizeof(output_path), "%s/%s", staged_result, output->d_name);
+            struct stat output_st;
+            if (stat(output_path, &output_st) < 0 || !S_ISREG(output_st.st_mode)) continue;
+            char destination[MAX_PATH_LEN];
+            snprintf(destination, sizeof(destination), "%s/%s", result_dir, output->d_name);
+            if (access(destination, F_OK) == 0 || rename(output_path, destination) < 0) {
+                closedir(result);
+                closedir(root);
+                worker_logf(cfg, job_id, "ERROR", "Duplicate or unreadable result %s", output->d_name);
+                return -1;
+            }
+        }
+        closedir(result);
+        processed++;
+    }
+    closedir(root);
+
+    if (!processed) {
+        return process_encrypt_single(cfg, job_id, params, work_dir, is_ps4_job, 1, 0, NULL);
+    }
+
+    worker_log(cfg, job_id, "INFO", "Uploading combined multi-save result...");
+    char result_zip[MAX_PATH_LEN];
+    snprintf(result_zip, sizeof(result_zip), "%s/result.zip", work_dir);
+    if (zip_create_from_dir(result_dir, result_zip) < 0) {
+        worker_log(cfg, job_id, "ERROR", "Failed to create multi-save result ZIP");
+        return -1;
+    }
+    if (worker_upload_result(cfg, job_id, result_zip) < 0) {
+        worker_log(cfg, job_id, "ERROR", "Failed to upload multi-save result");
+        return -1;
+    }
+    worker_logf(cfg, job_id, "INFO", "Encrypted %d save(s)", processed);
+    return 0;
+}
+
 static int process_encrypt(worker_config_t *cfg, const char *job_id,
                            const char *params, const char *work_dir,
                            int is_ps4_job) {
+    int multi_save = 0;
+    if (json_get_bool(params, "multi_save", &multi_save) < 0)
+        json_get_int(params, "multi_save", &multi_save);
+    if (multi_save)
+        return process_encrypt_multi(cfg, job_id, params, work_dir, is_ps4_job);
+    return process_encrypt_single(cfg, job_id, params, work_dir, is_ps4_job, 0, 0, NULL);
+}
+
+static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
+                                  const char *params, const char *work_dir,
+                                  int is_ps4_job, int files_staged,
+                                  int skip_upload, const char *forced_savename) {
     char savename[256] = {0};
-    json_get_string(params, "savename", savename, sizeof(savename));
-    worker_log(cfg, job_id, "INFO", "Downloading files...");
-    if (worker_download_files(cfg, job_id, work_dir, savename, sizeof(savename)) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to download files");
-        return -1;
+    if (forced_savename)
+        snprintf(savename, sizeof(savename), "%s", forced_savename);
+    else
+        json_get_string(params, "savename", savename, sizeof(savename));
+    if (!files_staged) {
+        worker_log(cfg, job_id, "INFO", "Downloading files...");
+        if (worker_download_files(cfg, job_id, work_dir, savename, sizeof(savename)) < 0) {
+            worker_log(cfg, job_id, "ERROR", "Failed to download files");
+            return -1;
+        }
     }
 
     int saveblocks = 0;
@@ -1382,6 +1515,8 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
         }
         unlink(src_bin);
     }
+
+    if (skip_upload) return 0;
 
     worker_log(cfg, job_id, "INFO", "Uploading result...");
     char result_zip[MAX_PATH_LEN];
@@ -2046,8 +2181,8 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
         /* Authenticate */
         char auth_msg[512];
         snprintf(auth_msg, sizeof(auth_msg),
-            "{\"type\":\"auth\",\"key\":\"%s\",\"platform\":\"ps5\"}",
-            cfg->worker_key);
+            "{\"type\":\"auth\",\"key\":\"%s\",\"platform\":\"ps5\",\"version\":\"%s\"}",
+            cfg->worker_key, WORKER_VERSION);
         if (tcp_send_msg(&conn, auth_msg) < 0) {
             tcp_disconnect(&conn);
             sleep(backoff);
