@@ -62,6 +62,7 @@ int main(void) {
 
     /* Initialize file logging */
     log_init();
+    log_stream_start(9089);
 
     /* Load config */
     worker_config_t cfg;

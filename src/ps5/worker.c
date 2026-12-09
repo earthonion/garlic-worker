@@ -2103,6 +2103,7 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
         delete_recursive(work_dir);
 
         garlic_log("[Garlic] Job %s complete (result=%d)\n", job_id, result);
+        log_flush();
 
         /* Periodic cleanup to prevent kernel resource exhaustion */
         jobs_since_cleanup++;
@@ -2296,6 +2297,7 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
 
             delete_recursive(work_dir);
             garlic_log("[TCP] Job %s complete (result=%d)\n", job_id, result);
+            log_flush();
 
             jobs_since_cleanup++;
             if (jobs_since_cleanup >= CLEANUP_INTERVAL) {

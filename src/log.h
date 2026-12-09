@@ -10,4 +10,7 @@ void garlic_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Flush log file to disk */
 void log_flush(void);
 
+/* Stream compressed log lines to TCP clients */
+void log_stream_start(int port);
+
 #endif
