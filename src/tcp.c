@@ -82,7 +82,7 @@ int tcp_recv_msg(tcp_conn_t *conn, char *buf, int buf_size) {
     if (tcp_recv_exact(conn->sock, &net_len, 4) < 0) return -1;
     uint32_t len = ntohl(net_len);
 
-    if ((int)len >= buf_size) {
+    if (buf_size <= 0 || len >= (uint32_t)buf_size) {
         garlic_log("[TCP] Message too large: %u bytes\n", len);
         return -1;
     }

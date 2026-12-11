@@ -18,6 +18,7 @@
 #include "json.h"
 #include "zip.h"
 #include "tcp.h"
+#include "tcp_result.h"
 #include "savedata.h"
 #include "sfo_account.h"
 #include "metadata_layout.h"
@@ -182,6 +183,7 @@ static _Thread_local tcp_conn_t *g_tcp = NULL;
 /* ── Worker API helpers ────────────────────────────────────────── */
 
 static _Thread_local char g_last_error[2048];
+static _Thread_local char g_tcp_upload_error[128];
 static pthread_mutex_t g_ppr_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void worker_log(worker_config_t *cfg, const char *job_id,
@@ -388,20 +390,11 @@ static int worker_download_files(worker_config_t *cfg, const char *job_id,
 static int worker_upload_result(worker_config_t *cfg, const char *job_id,
                                 const char *zip_path) {
     if (g_transport_mode == 1 && g_tcp) {
-        struct stat st;
-        if (stat(zip_path, &st) < 0) return -1;
-
-        char msg[512];
-        snprintf(msg, sizeof(msg),
-            "{\"type\":\"result_start\",\"job_id\":\"%s\",\"size\":%lld}",
-            job_id, (long long)st.st_size);
-        if (tcp_send_msg(g_tcp, msg) < 0) return -1;
-        if (tcp_send_file(g_tcp, zip_path) < 0) return -1;
-
-        char resp_buf[4096];
-        if (tcp_recv_msg(g_tcp, resp_buf, sizeof(resp_buf)) < 0) return -1;
-
-        garlic_log("[TCP] Upload complete (%lld bytes)\n", (long long)st.st_size);
+        g_tcp_upload_error[0] = '\0';
+        if (tcp_upload_result(g_tcp, job_id, zip_path,
+                              g_tcp_upload_error, sizeof(g_tcp_upload_error)) < 0)
+            return -1;
+        garlic_log("[TCP] Upload acknowledged for job %s\n", job_id);
         return 0;
     } else {
         char base_path[MAX_PATH_LEN];
@@ -681,7 +674,9 @@ static int process_ppr_derive(worker_config_t *cfg, const char *job_id,
     close(fd);
 
     if (worker_upload_result(cfg, job_id, json_path) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload PPR result");
+        worker_log(cfg, job_id, "ERROR",
+                   g_transport_mode == 1 && g_tcp_upload_error[0]
+                       ? g_tcp_upload_error : "Failed to upload PPR result");
         return -1;
     }
     worker_log(cfg, job_id, "INFO", "PPR derivation complete");
@@ -840,7 +835,9 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
         return -1;
     }
     if (worker_upload_result(cfg, job_id, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload result");
+        worker_log(cfg, job_id, "ERROR",
+                   g_transport_mode == 1 && g_tcp_upload_error[0]
+                       ? g_tcp_upload_error : "Failed to upload result");
         return -1;
     }
 
@@ -1083,7 +1080,9 @@ static int process_encrypt_multi(worker_config_t *cfg, const char *job_id,
         return -1;
     }
     if (worker_upload_result(cfg, job_id, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload multi-save result");
+        worker_log(cfg, job_id, "ERROR",
+                   g_transport_mode == 1 && g_tcp_upload_error[0]
+                       ? g_tcp_upload_error : "Failed to upload multi-save result");
         return -1;
     }
     worker_logf(cfg, job_id, "INFO", "Encrypted %d save(s)", processed);
@@ -1526,7 +1525,9 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
         return -1;
     }
     if (worker_upload_result(cfg, job_id, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload result");
+        worker_log(cfg, job_id, "ERROR",
+                   g_transport_mode == 1 && g_tcp_upload_error[0]
+                       ? g_tcp_upload_error : "Failed to upload result");
         return -1;
     }
 
@@ -1697,7 +1698,9 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
         return -1;
     }
     if (worker_upload_result(cfg, job_id, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload result");
+        worker_log(cfg, job_id, "ERROR",
+                   g_transport_mode == 1 && g_tcp_upload_error[0]
+                       ? g_tcp_upload_error : "Failed to upload result");
         return -1;
     }
 
@@ -1920,7 +1923,9 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
         return -1;
     }
     if (worker_upload_result(cfg, job_id, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload result");
+        worker_log(cfg, job_id, "ERROR",
+                   g_transport_mode == 1 && g_tcp_upload_error[0]
+                       ? g_tcp_upload_error : "Failed to upload result");
         return -1;
     }
 
@@ -1954,7 +1959,9 @@ static int process_keyset(worker_config_t *cfg, const char *job_id,
         return -1;
     }
     if (worker_upload_result(cfg, job_id, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload result");
+        worker_log(cfg, job_id, "ERROR",
+                   g_transport_mode == 1 && g_tcp_upload_error[0]
+                       ? g_tcp_upload_error : "Failed to upload result");
         return -1;
     }
 

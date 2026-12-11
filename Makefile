@@ -5,7 +5,7 @@ WORKER_KEY := $(shell python3 -c "import secrets; print(secrets.token_hex(32))")
 WORKER_VERSION ?= v1.7.9
 
 # Shared sources
-SHARED_SRCS := src/config.c src/json.c src/zip.c src/util.c src/log.c src/killswitch.c src/tcp.c
+SHARED_SRCS := src/config.c src/json.c src/zip.c src/util.c src/log.c src/killswitch.c src/tcp.c src/tcp_result.c
 
 # PS5
 PS5_CC      := $(PS5_PAYLOAD_SDK)/bin/prospero-clang
