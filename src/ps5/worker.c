@@ -11,6 +11,7 @@
 #include <sys/sysctl.h>
 #include <sys/ioctl.h>
 #include <pthread.h>
+#include "tcp_worker_stack.h"
 #include <ps5/kernel.h>
 
 #include "worker.h"
@@ -2326,9 +2327,11 @@ typedef struct {
 
 static void *worker_tcp_thread(void *opaque) {
     tcp_thread_args_t *args = opaque;
-    char work_dir[MAX_PATH_LEN];
-    snprintf(work_dir, sizeof(work_dir), "%s/thread%d", args->cfg.work_dir, args->index);
-    snprintf(args->cfg.work_dir, sizeof(args->cfg.work_dir), "%s", work_dir);
+    if (args->index > 0) {
+        char work_dir[MAX_PATH_LEN];
+        snprintf(work_dir, sizeof(work_dir), "%s/thread%d", args->cfg.work_dir, args->index);
+        snprintf(args->cfg.work_dir, sizeof(args->cfg.work_dir), "%s", work_dir);
+    }
     worker_tcp_connection(&args->cfg, args->index);
     free(args);
     return NULL;
@@ -2338,17 +2341,42 @@ void worker_loop_tcp(worker_config_t *cfg) {
     int count = cfg->concurrent_workers;
     if (count < 1) count = 1;
     if (count > 8) count = 8;
-    for (int index = 1; index < count; ++index) {
+    pthread_t primary_thread;
+    int primary_created = 0;
+    for (int index = 0; index < count; ++index) {
         tcp_thread_args_t *args = calloc(1, sizeof(*args));
-        if (!args) continue;
+        if (!args) {
+            garlic_log("[TCP] Worker %d thread allocation failed\n", index);
+            continue;
+        }
         args->cfg = *cfg;
         args->index = index;
+        pthread_attr_t attr;
+        int attr_rc = garlic_tcp_worker_attr(&attr);
         pthread_t thread;
-        if (pthread_create(&thread, NULL, worker_tcp_thread, args) == 0) {
-            pthread_detach(thread);
-        } else {
+        int create_rc = attr_rc == 0
+            ? pthread_create(&thread, &attr, worker_tcp_thread, args)
+            : attr_rc;
+        if (attr_rc == 0) pthread_attr_destroy(&attr);
+        if (create_rc != 0) {
+            garlic_log("[TCP] Worker %d creation failed rc=%d (stack=%u)\n",
+                       index, create_rc, GARLIC_TCP_WORKER_STACK_BYTES);
             free(args);
+            continue;
+        }
+        if (index == 0) {
+            primary_thread = thread;
+            primary_created = 1;
+        } else {
+            int detach_rc = pthread_detach(thread);
+            if (detach_rc != 0)
+                garlic_log("[TCP] Worker %d detach failed rc=%d\n", index, detach_rc);
         }
     }
-    worker_tcp_connection(cfg, 0);
+    if (primary_created) {
+        pthread_join(primary_thread, NULL);
+    } else {
+        garlic_log("[TCP] Worker 0 thread unavailable; using main thread\n");
+        worker_tcp_connection(cfg, 0);
+    }
 }
