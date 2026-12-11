@@ -101,15 +101,18 @@ int tcp_upload_result(tcp_conn_t *conn, const char *job_id, const char *path,
                  job_id, (long long)st.st_size) >= (int)sizeof(msg)) return -1;
     if (tcp_send_msg(conn, msg) < 0 || tcp_send_file(conn, path) < 0) {
         set_error(error, error_size, "Result upload interrupted");
+        tcp_disconnect(conn);
         return -1;
     }
     if (tcp_recv_msg(conn, response, sizeof(response)) < 0) {
         set_error(error, error_size, "Result acknowledgement missing or interrupted");
+        tcp_disconnect(conn);
         return -1;
     }
     set_error(error, error_size, "Result rejected by server");
     if (parse_ack(response, &ok, error, error_size) < 0) {
         set_error(error, error_size, "Malformed result acknowledgement");
+        tcp_disconnect(conn);
         return -1;
     }
     if (!ok) return -1;

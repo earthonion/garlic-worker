@@ -8,6 +8,12 @@
 static const char *ack;
 static int fail_send_message, fail_send_file, fail_receive;
 static int sent_messages, sent_files, received_messages;
+static int disconnects;
+
+void tcp_disconnect(tcp_conn_t *conn) {
+    ++disconnects;
+    conn->connected = 0;
+}
 
 int tcp_send_msg(tcp_conn_t *conn, const char *msg) {
     (void)conn;
@@ -38,12 +44,16 @@ static void check(const char *response, int expected, const char *message) {
     char error[128];
     ack = response;
     sent_messages = sent_files = received_messages = 0;
+    disconnects = 0;
     int result = tcp_upload_result(&conn, "test-job", "tests/.tcp-result-fixture",
                                    error, sizeof(error));
     /* The fixture is four bytes; the mock verifies the result_start size. */
     assert(result == expected);
     assert(strcmp(error, message) == 0);
     assert(sent_messages == 1 && sent_files == 1 && received_messages == 1);
+    assert(disconnects == (response == NULL ||
+           strcmp(message, "Malformed result acknowledgement") == 0 ||
+           strcmp(message, "Result acknowledgement missing or interrupted") == 0));
 }
 
 int main(void) {
@@ -71,12 +81,14 @@ int main(void) {
           "Result acknowledgement missing or interrupted");
     fail_receive = 0;
     fail_send_file = 1;
+    disconnects = 0;
     {
         tcp_conn_t conn = {0};
         char error[128];
         assert(tcp_upload_result(&conn, "test-job", "tests/.tcp-result-fixture",
                                  error, sizeof(error)) == -1);
         assert(strcmp(error, "Result upload interrupted") == 0);
+        assert(disconnects == 1);
     }
     remove("tests/.tcp-result-fixture");
     puts("TCP result acknowledgement tests passed");
