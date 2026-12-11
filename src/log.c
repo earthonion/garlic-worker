@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 
 #include "log.h"
+#include "listener.h"
 
 #ifndef LOG_PATH
 #define LOG_PATH "/data/garlic/log.txt"
@@ -18,6 +19,11 @@
 #define LOG_STREAM_PORT 9089
 #endif
 #define LOG_MAX_CLIENTS 8
+#ifdef MSG_NOSIGNAL
+#define LOG_SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
+#else
+#define LOG_SEND_FLAGS MSG_DONTWAIT
+#endif
 
 static int g_log_fd = -1;
 /* garlic_log() runs before log_init() during savedata_init(). */
@@ -32,7 +38,9 @@ static void log_write(const char *buf, int n) {
         write(g_log_fd, buf, n);
     for (int i = 0; i < LOG_MAX_CLIENTS; i++) {
         if (g_clients[i] < 0) continue;
-        if (send(g_clients[i], buf, n, MSG_DONTWAIT) < 0) {
+        /* A slow client must not hold the logging mutex or receive a
+         * truncated line followed by unrelated log messages. */
+        if (send(g_clients[i], buf, n, LOG_SEND_FLAGS) != n) {
             close(g_clients[i]);
             g_clients[i] = -1;
         }
@@ -48,10 +56,12 @@ static void log_write_repeat_summary(void) {
 }
 
 void log_init(void) {
-    for (int i = 0; i < LOG_MAX_CLIENTS; i++) g_clients[i] = -1;
+    pthread_mutex_lock(&g_log_mutex);
+    if (g_log_fd >= 0) close(g_log_fd);
     g_log_fd = open(LOG_PATH, O_CREAT | O_WRONLY | O_APPEND, 0644);
     if (g_log_fd < 0)
         printf("[Garlic] Warning: could not open log file %s\n", LOG_PATH);
+    pthread_mutex_unlock(&g_log_mutex);
 }
 
 void log_flush(void) {
@@ -85,25 +95,18 @@ void garlic_log(const char *fmt, ...) {
 
 static void *log_stream_thread(void *arg) {
     int port = (int)(intptr_t)arg;
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) return NULL;
-    int opt = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(port);
-    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(srv);
-        return NULL;
-    }
-    listen(srv, 2);
-    garlic_log("[Garlic] Log stream listening on port %d\n", port);
+    struct listener listener = LISTENER_INIT("Log stream", port, 2);
 
     while (1) {
-        int cli = accept(srv, NULL, NULL);
-        if (cli < 0) continue;
+        int cli = listener_accept(&listener);
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        int no_sigpipe = 1;
+        if (setsockopt(cli, SOL_SOCKET, SO_NOSIGPIPE,
+                       &no_sigpipe, sizeof(no_sigpipe)) < 0) {
+            close(cli);
+            continue;
+        }
+#endif
         pthread_mutex_lock(&g_log_mutex);
         int slot = -1;
         for (int i = 0; i < LOG_MAX_CLIENTS; i++) {
@@ -126,10 +129,16 @@ static void *log_stream_thread(void *arg) {
 
 void log_stream_start(int port) {
     pthread_t tid;
-    int error = pthread_create(&tid, NULL, log_stream_thread, (void *)(intptr_t)port);
+    pthread_attr_t attr;
+    int error = pthread_attr_init(&attr);
+    if (error == 0) {
+        error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (error == 0)
+            error = pthread_create(&tid, &attr, log_stream_thread, (void *)(intptr_t)port);
+        pthread_attr_destroy(&attr);
+    }
     if (error != 0) {
         garlic_log("[Garlic] Warning: could not start log stream (error %d)\n", error);
         return;
     }
-    pthread_detach(tid);
 }

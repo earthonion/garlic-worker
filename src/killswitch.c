@@ -4,39 +4,18 @@
 #include <unistd.h>
 #include <signal.h>
 #include <pthread.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
+#include <stdint.h>
 
 #include "killswitch.h"
 #include "log.h"
+#include "listener.h"
 
 static void *killswitch_thread(void *arg) {
     int port = (int)(intptr_t)arg;
-
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) return NULL;
-
-    int opt = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(port);
-
-    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(srv);
-        garlic_log("[Garlic] Kill switch: bind failed on port %d\n", port);
-        return NULL;
-    }
-
-    listen(srv, 1);
-    garlic_log("[Garlic] Kill switch listening on port %d\n", port);
+    struct listener listener = LISTENER_INIT("Kill switch", port, 1);
 
     while (1) {
-        int cli = accept(srv, NULL, NULL);
-        if (cli < 0) continue;
+        int cli = listener_accept(&listener);
 
         char buf[16] = {0};
         ssize_t n = read(cli, buf, sizeof(buf) - 1);
@@ -59,6 +38,14 @@ static void *killswitch_thread(void *arg) {
 
 void killswitch_start(int port) {
     pthread_t tid;
-    pthread_create(&tid, NULL, killswitch_thread, (void *)(intptr_t)port);
-    pthread_detach(tid);
+    pthread_attr_t attr;
+    int error = pthread_attr_init(&attr);
+    if (error == 0) {
+        error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (error == 0)
+            error = pthread_create(&tid, &attr, killswitch_thread, (void *)(intptr_t)port);
+        pthread_attr_destroy(&attr);
+    }
+    if (error != 0)
+        garlic_log("[Garlic] Warning: could not start kill switch (error %d)\n", error);
 }
