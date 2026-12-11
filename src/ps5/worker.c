@@ -19,6 +19,7 @@
 #include "zip.h"
 #include "tcp.h"
 #include "savedata.h"
+#include "staging_path.h"
 #include "sfo_account.h"
 #include "metadata_layout.h"
 #include "chives_io.h"
@@ -753,8 +754,8 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
 
         /* Copy to /data/ for mount */
         char data_path[MAX_PATH_LEN];
-        snprintf(data_path, sizeof(data_path), "/data/save_files/_work_%s", basename);
-        if (stage_save_to_data(save_path, data_path) < 0) {
+        if (garlic_staging_path(data_path, sizeof(data_path), save_worker_id(), 0, basename) < 0 ||
+            stage_save_to_data(save_path, data_path) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Failed to stage %s", basename);
             continue;
         }
@@ -774,7 +775,7 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
             else
                 worker_logf(cfg, job_id, "WARNING",
                             "Failed to mount %s (rc=%d)", basename, mret);
-            unlink(data_path);
+            if (!save_is_mounted()) unlink(data_path);
             continue;
         }
 
@@ -789,8 +790,7 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
                                   save_get_mount_point(), result_save_dir,
                                   !include_sce_sys) < 0) {
             worker_log(cfg, job_id, "ERROR", "Decrypted output is missing or truncated");
-            save_unmount();
-            unlink(data_path);
+            if (save_unmount() == 0) unlink(data_path);
             return -1;
         }
         if (!detect_is_ps4(data_path)) {
@@ -805,14 +805,12 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
                 mkdir(sys_dir, 0777);
                 if (install_sfo_file(result_sfo, real_sfo, (uint32_t)real_sfo_len) < 0) {
                     worker_log(cfg, job_id, "ERROR", "Failed to write real param.sfo into decrypted output");
-                    save_unmount();
-                    unlink(data_path);
+                    if (save_unmount() == 0) unlink(data_path);
                     return -1;
                 }
             } else if (zero_sfo) {
                 worker_log(cfg, job_id, "ERROR", "Cannot recover real param.sfo for chives.json export");
-                save_unmount();
-                unlink(data_path);
+                if (save_unmount() == 0) unlink(data_path);
                 return -1;
             }
             char nested_chives[MAX_PATH_LEN];
@@ -821,7 +819,12 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
                 worker_log(cfg, job_id, "WARNING", "Failed to export chives.json geometry");
             }
         }
-        save_unmount();
+        if (save_unmount() < 0) {
+            worker_logf(cfg, job_id, "ERROR",
+                        "Unmount failed worker=%d save=%s; staged image retained",
+                        save_worker_id(), basename);
+            return -1;
+        }
         unlink(data_path);
         processed++;
     }
@@ -1579,8 +1582,8 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
                     basename, i + 1, save_count);
 
         char data_path[MAX_PATH_LEN];
-        snprintf(data_path, sizeof(data_path), "/data/save_files/_work_%s", basename);
-        if (stage_save_to_data(save_path, data_path) < 0) {
+        if (garlic_staging_path(data_path, sizeof(data_path), save_worker_id(), 0, basename) < 0 ||
+            stage_save_to_data(save_path, data_path) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Failed to stage %s", basename);
             continue;
         }
@@ -1611,7 +1614,7 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
 
         if (patch_sfo_account(sfo_path, new_aid, NULL) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Cannot patch and verify param.sfo for %s", basename);
-            save_unmount();
+            if (save_unmount() < 0) return -1;
             unlink(data_path);
             continue;
         }
@@ -1629,16 +1632,15 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
             }
             if (!resign_sfo_len) {
                 worker_logf(cfg, job_id, "WARNING", "Cannot read final param.sfo for %s", basename);
-                save_unmount();
+                if (save_unmount() < 0) return -1;
                 unlink(data_path);
                 continue;
             }
         }
 
         if (save_unmount() < 0) {
-            worker_logf(cfg, job_id, "WARNING", "Cannot finalize %s", basename);
-            unlink(data_path);
-            continue;
+            worker_logf(cfg, job_id, "ERROR", "Cannot unmount %s; staged image retained", basename);
+            return -1;
         }
 
         /* PS5: write the resigned SFO back into the header blob */
@@ -1760,8 +1762,11 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
     char data_path[MAX_PATH_LEN];
     const char *sb = strrchr(sample_saves[0], '/');
     sb = sb ? sb + 1 : sample_saves[0];
-    snprintf(data_path, sizeof(data_path), "/data/save_files/_sample_%s", sb);
-    copy_file(sample_saves[0], data_path);
+    if (garlic_staging_path(data_path, sizeof(data_path), save_worker_id(), 1, sb) < 0 ||
+        stage_save_to_data(sample_saves[0], data_path) < 0) {
+        worker_log(cfg, job_id, "ERROR", "Failed to stage sample save");
+        return -1;
+    }
 
     int mret = save_mount(data_path);
     if (mret == SAVE_ERR_CORRUPTED)
@@ -1778,9 +1783,12 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
                 worker_log(cfg, job_id, "INFO", "Keystone extracted OK");
             }
         }
-        save_unmount();
+        if (save_unmount() < 0) {
+            worker_log(cfg, job_id, "ERROR", "Sample unmount failed; staged image retained");
+            return -1;
+        }
     }
-    unlink(data_path);
+    if (!save_is_mounted()) unlink(data_path);
 
     if (!have_keystone) {
         worker_log(cfg, job_id, "ERROR", "Failed to extract keystone from sample");
@@ -1808,8 +1816,8 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
         worker_logf(cfg, job_id, "INFO", "Reregioning %s (%d/%d)...",
                     basename, i + 1, save_count);
 
-        snprintf(data_path, sizeof(data_path), "/data/save_files/_work_%s", basename);
-        if (stage_save_to_data(save_path, data_path) < 0) {
+        if (garlic_staging_path(data_path, sizeof(data_path), save_worker_id(), 0, basename) < 0 ||
+            stage_save_to_data(save_path, data_path) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Failed to stage %s", basename);
             continue;
         }
@@ -1841,7 +1849,7 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
 
         if (patch_sfo_account(sfo_path, new_aid, NULL) < 0) {
             worker_logf(cfg, job_id, "WARNING", "Cannot patch and verify param.sfo for %s", basename);
-            save_unmount();
+            if (save_unmount() < 0) return -1;
             unlink(data_path);
             continue;
         }
@@ -1854,7 +1862,7 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
         if (ks_fd >= 0) close(ks_fd);
         if (ks_written != KEYSTONE_SIZE) {
             worker_logf(cfg, job_id, "WARNING", "Cannot write complete keystone for %s", basename);
-            save_unmount();
+            if (save_unmount() < 0) return -1;
             unlink(data_path);
             continue;
         }
@@ -1873,16 +1881,15 @@ static int process_reregion(worker_config_t *cfg, const char *job_id,
             }
             if (!rereg_sfo_len) {
                 worker_logf(cfg, job_id, "WARNING", "Cannot read final param.sfo for %s", basename);
-                save_unmount();
+                if (save_unmount() < 0) return -1;
                 unlink(data_path);
                 continue;
             }
         }
 
         if (save_unmount() < 0) {
-            worker_logf(cfg, job_id, "WARNING", "Cannot finalize %s", basename);
-            unlink(data_path);
-            continue;
+            worker_logf(cfg, job_id, "ERROR", "Cannot unmount %s; staged image retained", basename);
+            return -1;
         }
 
         /* PS5: write patched SFO back to blob */
@@ -1986,6 +1993,11 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
     int next_platform_idx = 0;
 
     while (1) {
+        if (save_is_mounted() && save_unmount() < 0) {
+            garlic_log("[Garlic] Worker %d holding stale mount; delaying next claim\n", worker_index);
+            sleep(cfg->poll_interval > 0 ? cfg->poll_interval : 5);
+            continue;
+        }
         http_response_t *resp = calloc(1, sizeof(*resp));
         if (!resp) {
             sleep(cfg->poll_interval);
@@ -2087,6 +2099,12 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
             worker_logf(cfg, job_id, "ERROR", "Unknown operation: %s", operation);
         }
 
+        /* Resolve native cleanup before reporting completion. */
+        if (save_is_mounted() && save_unmount() < 0) {
+            garlic_log("[Garlic] Job cleanup unmount failed worker=%d job=%s\n", worker_index, job_id);
+            result = -1;
+        }
+
         /* Set final status */
         if (result == 0)
             worker_set_status(cfg, job_id, "done", NULL);
@@ -2094,10 +2112,6 @@ static void worker_http_connection(worker_config_t *cfg, int worker_index) {
             /* Status may already be set to failed by the processor */
             worker_set_status(cfg, job_id, "failed",
                               g_last_error[0] ? g_last_error : NULL);
-
-        /* Force unmount if still mounted */
-        if (save_is_mounted())
-            save_unmount();
 
         /* Cleanup work directory */
         delete_recursive(work_dir);
@@ -2228,6 +2242,11 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
         backoff = 2;
 
         while (conn.connected) {
+            if (save_is_mounted() && save_unmount() < 0) {
+                garlic_log("[TCP] Worker %d holding stale mount; delaying ready\n", worker_index);
+                sleep(backoff);
+                continue;
+            }
             const char *ready_msg = worker_index < cfg->save_workers
                 ? "{\"type\":\"ready\"}"
                 : "{\"type\":\"ready\",\"operations\":[\"ppr_derive\"]}";
@@ -2286,14 +2305,16 @@ static void worker_tcp_connection(worker_config_t *cfg, int worker_index) {
             else
                 worker_logf(cfg, job_id, "ERROR", "Unknown operation: %s", operation);
 
+            if (save_is_mounted() && save_unmount() < 0) {
+                garlic_log("[TCP] Job cleanup unmount failed worker=%d job=%s\n", worker_index, job_id);
+                result = -1;
+            }
+
             if (result == 0)
                 worker_set_status(cfg, job_id, "done", NULL);
             else if (result < 0)
                 worker_set_status(cfg, job_id, "failed",
                                   g_last_error[0] ? g_last_error : NULL);
-
-            if (save_is_mounted())
-                save_unmount();
 
             delete_recursive(work_dir);
             garlic_log("[TCP] Job %s complete (result=%d)\n", job_id, result);
