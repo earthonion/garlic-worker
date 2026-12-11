@@ -25,6 +25,9 @@ static int scan_string(const char **p, const char **start, size_t *length) {
             ++*p;
             if (**p == 'u') {
                 for (int i = 0; i < 4; ++i) {
+                    /* Check the next byte before advancing: a truncated
+                     * escape must never move the cursor past the NUL. */
+                    if ((*p)[1] == '\0') return -1;
                     ++*p;
                     if (!isxdigit((unsigned char)**p)) return -1;
                 }

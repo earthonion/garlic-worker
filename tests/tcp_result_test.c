@@ -75,6 +75,33 @@ int main(void) {
     check("{\"type\":\"job\",\"ok\":true}", -1, "Malformed result acknowledgement");
     check("{\"type\":\"result_ack\"}", -1, "Malformed result acknowledgement");
     check("{\"type\":\"result_ack\",\"ok\":true,\"ok\":false}", -1, "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"type\":\"result_ack\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"one\",\"error\":\"two\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"other\",\"ok\":true}", -1, "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":\"true\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":null}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"Bad \\u\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"Bad \\u1\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"Bad \\u12\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"Bad \\u123\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"Bad \\u12xz\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"unterminated}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"bad \\q\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"bad\nline\"}", -1,
+          "Malformed result acknowledgement");
+    check("{\"type\":\"result_ack\",\"ok\":true,\"error\":\"Bad \\u12", -1,
+          "Malformed result acknowledgement");
     check(NULL, -1, "Result acknowledgement missing or interrupted");
     fail_receive = 1;
     check("{\"type\":\"result_ack\",\"ok\":true}", -1,
