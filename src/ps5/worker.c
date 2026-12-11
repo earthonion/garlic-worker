@@ -2341,9 +2341,7 @@ void worker_loop_tcp(worker_config_t *cfg) {
     int count = cfg->concurrent_workers;
     if (count < 1) count = 1;
     if (count > 8) count = 8;
-    pthread_t primary_thread;
-    int primary_created = 0;
-    for (int index = 0; index < count; ++index) {
+    for (int index = 1; index < count; ++index) {
         tcp_thread_args_t *args = calloc(1, sizeof(*args));
         if (!args) {
             garlic_log("[TCP] Worker %d thread allocation failed\n", index);
@@ -2364,19 +2362,43 @@ void worker_loop_tcp(worker_config_t *cfg) {
             free(args);
             continue;
         }
-        if (index == 0) {
-            primary_thread = thread;
-            primary_created = 1;
-        } else {
-            int detach_rc = pthread_detach(thread);
-            if (detach_rc != 0)
-                garlic_log("[TCP] Worker %d detach failed rc=%d\n", index, detach_rc);
-        }
+        int detach_rc = pthread_detach(thread);
+        if (detach_rc != 0)
+            garlic_log("[TCP] Worker %d detach failed rc=%d\n", index, detach_rc);
     }
-    if (primary_created) {
-        pthread_join(primary_thread, NULL);
-    } else {
-        garlic_log("[TCP] Worker 0 thread unavailable; using main thread\n");
-        worker_tcp_connection(cfg, 0);
+
+    /* Worker 0 must also use the configured stack. Keep other workers alive
+     * while retrying its creation; never run it on the main thread. */
+    for (;;) {
+        tcp_thread_args_t *args = calloc(1, sizeof(*args));
+        if (!args) {
+            garlic_log("[TCP] Worker 0 thread allocation failed; retrying\n");
+            sleep(2);
+            continue;
+        }
+        args->cfg = *cfg;
+        args->index = 0;
+        pthread_attr_t attr;
+        int attr_rc = garlic_tcp_worker_attr(&attr);
+        pthread_t thread;
+        int create_rc = attr_rc == 0
+            ? pthread_create(&thread, &attr, worker_tcp_thread, args)
+            : attr_rc;
+        if (attr_rc == 0) pthread_attr_destroy(&attr);
+        if (create_rc != 0) {
+            garlic_log("[TCP] Worker 0 creation failed rc=%d (stack=%u); retrying\n",
+                       create_rc, GARLIC_TCP_WORKER_STACK_BYTES);
+            free(args);
+            sleep(2);
+            continue;
+        }
+        int join_rc = pthread_join(thread, NULL);
+        if (join_rc != 0) {
+            /* The thread may still be running. Do not create a second
+             * worker 0 on an uncertain join result. */
+            garlic_log("[TCP] Worker 0 join failed rc=%d; keeping payload alive\n", join_rc);
+            for (;;) sleep(60);
+        }
+        garlic_log("[TCP] Worker 0 thread exited; restarting\n");
     }
 }
