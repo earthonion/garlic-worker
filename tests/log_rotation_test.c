@@ -16,7 +16,8 @@
 static char test_log_path[1024];
 static int fail_open, fail_archive_open, fail_temp_open, fail_mkdir, fail_write;
 static int fail_archive_write, fail_rename, partial_write, interrupt_write;
-static int partial_copy, interrupt_copy, archive_fd_for_test = -1;
+static int partial_copy, interrupt_copy, fail_temp_write;
+static int archive_fd_for_test = -1, temp_fd_for_test = -1;
 static int test_open(const char *path, int flags, ...);
 static int test_rename(const char *old_path, const char *new_path);
 static int __attribute__((unused)) test_link(const char *old_path, const char *new_path);
@@ -61,6 +62,8 @@ static int test_open(const char *path, int flags, ...) {
     int fd = open(path, flags, mode);
     if (fd >= 0 && strstr(path, "/logs/log-") && (flags & O_EXCL))
         archive_fd_for_test = fd;
+    if (fd >= 0 && strstr(path, ".rotation-tmp") && (flags & O_EXCL))
+        temp_fd_for_test = fd;
     return fd;
 }
 /* PS5 may reject hard links even when ordinary files and directories work.
@@ -82,6 +85,9 @@ static ssize_t test_write(int fd, const void *buf, size_t size) {
         if (interrupt_copy) { interrupt_copy--; errno = EINTR; return -1; }
         if (fail_archive_write) { fail_archive_write--; errno = EIO; return -1; }
         if (partial_copy && size > 1) { partial_copy--; size = 1; }
+    }
+    if (fd == temp_fd_for_test && fail_temp_write) {
+        fail_temp_write--; errno = EIO; return -1;
     }
     if (fd == g_log_fd) {
         if (interrupt_write) { interrupt_write--; errno = EINTR; return -1; }
@@ -116,7 +122,8 @@ static void reset(const char *base) {
     g_repeat_count = 0;
     fail_open = fail_archive_open = fail_temp_open = fail_mkdir = fail_write = 0;
     fail_archive_write = fail_rename = partial_write = interrupt_write = 0;
-    partial_copy = interrupt_copy = 0; archive_fd_for_test = -1;
+    partial_copy = interrupt_copy = fail_temp_write = 0;
+    archive_fd_for_test = temp_fd_for_test = -1;
     path(test_log_path, sizeof(test_log_path), base, "log.txt");
 }
 static void fill_active(size_t length) {
@@ -128,6 +135,16 @@ static int exists(const char *base, const char *name) {
     char target[1024];
     path(target, sizeof(target), base, name);
     return access(target, F_OK) == 0;
+}
+static void assert_archive_limit(const char *base) {
+    for (int index = 1; ; ++index) {
+        char suffix[64], filename[1024];
+        snprintf(suffix, sizeof(suffix), "logs/log-%d.txt", index);
+        path(filename, sizeof(filename), base, suffix);
+        struct stat st;
+        if (stat(filename, &st) < 0) break;
+        assert(st.st_size > 0 && st.st_size <= LOG_ROTATE_SIZE);
+    }
 }
 static int remove_entry(const char *name, const struct stat *st, int type, struct FTW *ftw) {
     (void)st; (void)type; (void)ftw;
@@ -146,12 +163,15 @@ static void case_dir(char *out) {
 static void test_threshold_and_numbering(void) {
     char base[1024]; case_dir(base);
     log_init();
-    garlic_log("below\n");
-    assert(!exists(base, "logs/log-1.txt"));
     fill_active(LOG_ROTATE_SIZE - 4);
     log_init();
     garlic_log("abc\n");
     assert(exists(base, "logs/log-1.txt"));
+    char filename[1024]; size_t length;
+    path(filename, sizeof(filename), base, "logs/log-1.txt");
+    char *data = read_all(filename, &length);
+    assert(length == LOG_ROTATE_SIZE && !strcmp(data + length - 4, "abc\n"));
+    free(data);
     garlic_log("fresh\n");
     fill_active(LOG_ROTATE_SIZE);
     log_init();
@@ -159,10 +179,42 @@ static void test_threshold_and_numbering(void) {
     fill_active(LOG_ROTATE_SIZE);
     log_init();
     assert(exists(base, "logs/log-3.txt"));
-    size_t length;
-    char *data = read_all(test_log_path, &length);
+    data = read_all(test_log_path, &length);
     assert(length == 0);
     free(data);
+    assert_archive_limit(base);
+    finish_case(base);
+}
+static void test_crossing_entry_and_oversized_entry(void) {
+    char base[1024], filename[1024]; case_dir(base);
+    fill_active(LOG_ROTATE_SIZE - 3);
+    log_init();
+    garlic_log("whole\n");
+    path(filename, sizeof(filename), base, "logs/log-1.txt");
+    size_t length; char *data = read_all(filename, &length);
+    assert(length == LOG_ROTATE_SIZE - 3); free(data);
+    data = read_all(test_log_path, &length);
+    assert(length == 6 && !strcmp(data, "whole\n")); free(data);
+
+    /* A single entry cannot fit in any archive. Split it without losing bytes. */
+    size_t huge_size = LOG_ROTATE_SIZE + 123;
+    char *huge = malloc(huge_size);
+    assert(huge);
+    memset(huge, 'Q', huge_size);
+    log_write_file(huge, huge_size);
+    path(filename, sizeof(filename), base, "logs/log-2.txt");
+    data = read_all(filename, &length);
+    assert(length == 6 && !strcmp(data, "whole\n")); free(data);
+    path(filename, sizeof(filename), base, "logs/log-3.txt");
+    data = read_all(filename, &length);
+    assert(length == LOG_ROTATE_SIZE);
+    for (size_t i = 0; i < length; ++i) assert(data[i] == 'Q');
+    free(data);
+    data = read_all(test_log_path, &length);
+    assert(length == 123);
+    for (size_t i = 0; i < length; ++i) assert(data[i] == 'Q');
+    free(data); free(huge);
+    assert_archive_limit(base);
     finish_case(base);
 }
 static void test_restart_and_gaps(void) {
@@ -177,11 +229,60 @@ static void test_restart_and_gaps(void) {
     fill_active(LOG_ROTATE_SIZE + 1);
     log_init();
     assert(exists(base, "logs/log-4.txt") && !exists(base, "logs/log-2.txt"));
+    path(filename, sizeof(filename), base, "logs/log-4.txt");
+    size_t archive_length; char *archive_data = read_all(filename, &archive_length);
+    assert(archive_length == LOG_ROTATE_SIZE); free(archive_data);
+    archive_data = read_all(test_log_path, &archive_length);
+    assert(archive_length == 1); free(archive_data);
     size_t length; char *data;
     path(filename, sizeof(filename), base, "logs/log-1.txt");
     data = read_all(filename, &length); assert(length == 4 && !memcmp(data, "keep", 4)); free(data);
     path(filename, sizeof(filename), base, "logs/log-3.txt");
     data = read_all(filename, &length); assert(length == 4 && !memcmp(data, "stay", 4)); free(data);
+    finish_case(base);
+}
+static void test_restart_oversized_content(void) {
+    char base[1024], filename[1024]; case_dir(base);
+    size_t original_size = 2 * LOG_ROTATE_SIZE + 237;
+    char *original = malloc(original_size);
+    assert(original);
+    for (size_t i = 0; i < original_size; ++i)
+        original[i] = i % 97 == 96 ? '\n' : (char)('a' + i % 26);
+    int fd = open(test_log_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    assert(fd >= 0 && write(fd, original, original_size) == (ssize_t)original_size);
+    close(fd);
+    log_init();
+    char *joined = malloc(original_size + 16);
+    assert(joined);
+    size_t total = 0;
+    for (int index = 1; index <= 2; ++index) {
+        char suffix[64]; snprintf(suffix, sizeof(suffix), "logs/log-%d.txt", index);
+        path(filename, sizeof(filename), base, suffix);
+        size_t length; char *data = read_all(filename, &length);
+        assert(length <= LOG_ROTATE_SIZE);
+        memcpy(joined + total, data, length); total += length; free(data);
+    }
+    size_t length; char *data = read_all(test_log_path, &length);
+    memcpy(joined + total, data, length); total += length; free(data);
+    assert(total == original_size && !memcmp(joined, original, original_size));
+    garlic_log("after restart\n");
+    data = read_all(test_log_path, &length);
+    assert(strstr(data, "after restart\n")); free(data);
+    assert_archive_limit(base);
+    free(original); free(joined);
+    finish_case(base);
+}
+static void test_oversized_recovery_failure(void) {
+    char base[1024]; case_dir(base);
+    fill_active(LOG_ROTATE_SIZE + 32);
+    fail_temp_write = 1;
+    log_init();
+    assert(fail_temp_write == 0 && !exists(base, "logs/log-1.txt"));
+    struct stat st;
+    assert(stat(test_log_path, &st) == 0 && st.st_size > LOG_ROTATE_SIZE);
+    log_init();
+    assert(exists(base, "logs/log-1.txt"));
+    assert_archive_limit(base);
     finish_case(base);
 }
 static void test_failures_and_recovery(void) {
@@ -214,10 +315,14 @@ static void test_failures_and_recovery(void) {
     size_t length; char *data;
     char archive[1024]; path(archive, sizeof(archive), base, "logs/log-1.txt");
     data = read_all(archive, &length);
-    assert(strstr(data + LOG_ROTATE_SIZE, "archive open failure\n") &&
-           strstr(data + LOG_ROTATE_SIZE, "rename failure\n") &&
-           strstr(data + LOG_ROTATE_SIZE, "Warning: log rotation"));
+    assert(length == LOG_ROTATE_SIZE); free(data);
+    data = read_all(test_log_path, &length);
+    assert(strstr(data, "archive open failure\n") &&
+           strstr(data, "rename failure\n") &&
+           strstr(data, "Warning: log rotation") &&
+           strstr(data, "recovered\n"));
     free(data);
+    assert_archive_limit(base);
     reset(base);
     fail_open = 1; log_init();
     assert(g_log_fd < 0);
@@ -248,10 +353,10 @@ static void test_stream_repeat_and_short_writes(void) {
     size_t length; char *archived;
     char archive[1024]; path(archive, sizeof(archive), base, "logs/log-1.txt");
     archived = read_all(archive, &length);
-    assert(length == LOG_ROTATE_SIZE + 1 && !strcmp(archived + LOG_ROTATE_SIZE - 6, "record\n"));
+    assert(length == LOG_ROTATE_SIZE - 6);
     free(archived);
     char *active = read_all(test_log_path, &length);
-    assert(!strcmp(active, "repeat\n[x3]\n")); free(active);
+    assert(!strcmp(active, "record\nrepeat\n[x3]\n")); free(active);
     close(pair[0]); close(pair[1]); g_clients[0] = -1;
     finish_case(base);
 }
@@ -276,6 +381,7 @@ static void test_concurrent_records(void) {
         if (access(filename, F_OK) != 0 && index > 0) { assert(index >= 4); break; }
         size_t length; char *data = read_all(filename, &length);
         char *save = NULL;
+        if (index > 0) assert(length <= LOG_ROTATE_SIZE);
         for (char *line = strtok_r(data, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
             int thread, record;
             assert(sscanf(line, "T%d:%d", &thread, &record) == 2);
@@ -295,7 +401,10 @@ int main(void) {
     assert(quiet >= 0 && dup2(quiet, STDOUT_FILENO) == STDOUT_FILENO);
     close(quiet);
     test_threshold_and_numbering();
+    test_crossing_entry_and_oversized_entry();
     test_restart_and_gaps();
+    test_restart_oversized_content();
+    test_oversized_recovery_failure();
     test_failures_and_recovery();
     test_stream_repeat_and_short_writes();
     test_concurrent_records();

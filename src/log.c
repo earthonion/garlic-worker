@@ -133,108 +133,145 @@ static void log_rotation_warning(const char *operation, int error) {
     }
 }
 
-static int log_copy_archive(int archive_fd) {
-    int source = open(LOG_PATH, O_RDONLY);
-    if (source < 0) return -1;
-    struct stat source_stat;
-    if (fstat(source, &source_stat) < 0) {
-        int error = errno;
-        close(source);
-        errno = error;
-        return -1;
-    }
+static int log_copy_range(int source, int destination, off_t start, off_t length) {
+    if (lseek(source, start, SEEK_SET) < 0) return -1;
     char buffer[16384];
-    off_t copied = 0;
-    int result = 0;
-    for (;;) {
-        ssize_t count = read(source, buffer, sizeof(buffer));
+    while (length > 0) {
+        size_t amount = length < (off_t)sizeof(buffer) ? (size_t)length : sizeof(buffer);
+        ssize_t count = read(source, buffer, amount);
         if (count < 0 && errno == EINTR) continue;
-        if (count < 0) { result = -1; break; }
-        if (count == 0) break;
+        if (count < 0) return -1;
+        if (count == 0) { errno = EIO; return -1; }
         size_t done = 0;
         while (done < (size_t)count) {
-            ssize_t written = write(archive_fd, buffer + done,
+            ssize_t written = write(destination, buffer + done,
                                     (size_t)count - done);
             if (written < 0 && errno == EINTR) continue;
             if (written <= 0) {
                 if (written == 0) errno = EIO;
-                result = -1;
-                break;
+                return -1;
             }
             done += (size_t)written;
-            copied += written;
         }
-        if (result < 0) break;
+        length -= count;
     }
-    if (result == 0 && copied != source_stat.st_size) {
-        errno = EIO;
-        result = -1;
-    }
-    int error = errno;
-    if (close(source) < 0 && result == 0) { result = -1; error = errno; }
-    errno = error;
-    return result;
+    return 0;
 }
 
-static void log_rotate(void) {
-    if (g_log_fd < 0 || g_log_size < LOG_ROTATE_SIZE) return;
+/* Prefer a newline when an older active file is already over the limit.
+ * An individual line longer than the limit must be split at the limit. */
+static off_t log_archive_prefix(int source, off_t size) {
+    if (size <= LOG_ROTATE_SIZE) return size;
+    if (lseek(source, 0, SEEK_SET) < 0) return -1;
+    char buffer[16384];
+    off_t position = 0, last_newline = 0;
+    while (position < LOG_ROTATE_SIZE) {
+        size_t amount = LOG_ROTATE_SIZE - position < (off_t)sizeof(buffer)
+                      ? (size_t)(LOG_ROTATE_SIZE - position) : sizeof(buffer);
+        ssize_t count = read(source, buffer, amount);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) return -1;
+        if (count == 0) { errno = EIO; return -1; }
+        for (ssize_t i = 0; i < count; ++i)
+            if (buffer[i] == '\n') last_newline = position + i + 1;
+        position += count;
+    }
+    return last_newline ? last_newline : LOG_ROTATE_SIZE;
+}
+
+static int log_rotate(void) {
+    if (g_log_fd < 0 || g_log_size == 0) return 0;
     char dir[LOG_PATH_SIZE], archive[LOG_PATH_SIZE];
     if (log_archive_dir(dir, sizeof(dir)) < 0) {
         log_rotation_warning("archive directory", errno);
-        return;
+        return -1;
     }
     unsigned long long number;
     if (log_next_archive(dir, &number) < 0) {
         log_rotation_warning("archive listing", errno);
-        return;
+        return -1;
+    }
+    int source = open(LOG_PATH, O_RDONLY);
+    if (source < 0) { log_rotation_warning("archive source", errno); return -1; }
+    struct stat source_stat;
+    if (fstat(source, &source_stat) < 0) {
+        int error = errno; close(source);
+        log_rotation_warning("archive stat", error); return -1;
+    }
+    off_t prefix = log_archive_prefix(source, source_stat.st_size);
+    if (prefix <= 0) {
+        int error = prefix < 0 ? errno : EIO; close(source);
+        log_rotation_warning("archive boundary", error); return -1;
     }
     int archive_fd;
     for (;;) {
         int n = snprintf(archive, sizeof(archive), "%s/log-%llu.txt", dir, number);
         if (n < 0 || (size_t)n >= sizeof(archive)) {
+            close(source);
             log_rotation_warning("archive path", ENAMETOOLONG);
-            return;
+            return -1;
         }
         /* Exclusive creation preserves existing archives, including races. */
         archive_fd = open(archive, O_WRONLY | O_CREAT | O_EXCL, 0644);
         if (archive_fd >= 0) break;
         if (errno != EEXIST || number == ULLONG_MAX) {
-            log_rotation_warning("archive creation", errno);
-            return;
+            int error = errno; close(source);
+            log_rotation_warning("archive creation", error);
+            return -1;
         }
         number++;
     }
-    if (log_copy_archive(archive_fd) < 0) {
+    if (log_copy_range(source, archive_fd, 0, prefix) < 0) {
         int error = errno;
+        close(source);
         close(archive_fd);
         if (unlink(archive) < 0) log_warning("archive rollback", errno);
         log_rotation_warning("archive copy", error);
-        return;
+        return -1;
     }
     int sync_result = fsync(archive_fd);
     int sync_error = errno;
     int close_result = close(archive_fd);
     if (sync_result < 0 || close_result < 0) {
         int error = sync_result < 0 ? sync_error : errno;
+        close(source);
         if (unlink(archive) < 0) log_warning("archive rollback", errno);
         log_rotation_warning("archive sync", error);
-        return;
+        return -1;
     }
     /* Prepare the new active inode before replacing the old path. A failed
      * rename leaves the old active file in place and rolls back the copy. */
     char temporary[LOG_PATH_SIZE];
     int n = snprintf(temporary, sizeof(temporary), "%s.rotation-tmp", LOG_PATH);
     if (n < 0 || (size_t)n >= sizeof(temporary)) {
+        close(source);
         if (unlink(archive) < 0) log_warning("archive rollback", errno);
         log_rotation_warning("temporary path", ENAMETOOLONG);
-        return;
+        return -1;
     }
     int new_fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_APPEND, 0644);
     if (new_fd < 0) {
         int error = errno;
+        close(source);
         if (unlink(archive) < 0) log_warning("archive rollback", errno);
         log_rotation_warning("active preparation", error);
-        return;
+        return -1;
+    }
+    off_t tail = source_stat.st_size - prefix;
+    if (log_copy_range(source, new_fd, prefix, tail) < 0 || fsync(new_fd) < 0) {
+        int error = errno;
+        close(source); close(new_fd);
+        if (unlink(temporary) < 0) log_warning("temporary rollback", errno);
+        if (unlink(archive) < 0) log_warning("archive rollback", errno);
+        log_rotation_warning("active preparation", error);
+        return -1;
+    }
+    if (close(source) < 0) {
+        int error = errno; close(new_fd);
+        if (unlink(temporary) < 0) log_warning("temporary rollback", errno);
+        if (unlink(archive) < 0) log_warning("archive rollback", errno);
+        log_rotation_warning("archive source close", error);
+        return -1;
     }
     if (rename(temporary, LOG_PATH) < 0) {
         int error = errno;
@@ -242,23 +279,16 @@ static void log_rotate(void) {
         if (unlink(temporary) < 0) log_warning("temporary rollback", errno);
         if (unlink(archive) < 0) log_warning("archive rollback", errno);
         log_rotation_warning("active replacement", error);
-        return;
+        return -1;
     }
     close(g_log_fd);
     g_log_fd = new_fd;
-    g_log_size = 0;
+    g_log_size = tail;
     g_rotation_warning_reported = 0;
+    return 0;
 }
 
-static void log_write_file(const char *buf, size_t n) {
-    if (g_log_fd < 0) {
-        if (log_open_active() < 0) {
-            log_warning("active open", errno);
-            return;
-        }
-        log_rotate(); /* An oversized active file may predate this process. */
-    }
-    if (g_log_fd < 0) return;
+static size_t log_append_bytes(const char *buf, size_t n) {
     size_t written = 0;
     while (written < n) {
         ssize_t count = write(g_log_fd, buf + written, n - written);
@@ -270,7 +300,49 @@ static void log_write_file(const char *buf, size_t n) {
         written += (size_t)count;
         g_log_size += count;
     }
-    if (written == n) log_rotate();
+    return written;
+}
+
+static void log_rotate_full_active(void) {
+    while (g_log_fd >= 0 && g_log_size >= LOG_ROTATE_SIZE)
+        if (log_rotate() < 0) break;
+}
+
+static void log_write_file(const char *buf, size_t n) {
+    if (g_log_fd < 0) {
+        if (log_open_active() < 0) {
+            log_warning("active open", errno);
+            return;
+        }
+        log_rotate_full_active(); /* An oversized active file may predate this process. */
+    }
+    if (g_log_fd < 0) return;
+    size_t written = 0;
+    while (written < n) {
+        size_t remaining = n - written;
+        if (g_log_size >= LOG_ROTATE_SIZE ||
+            (g_log_size > 0 && remaining > (size_t)(LOG_ROTATE_SIZE - g_log_size))) {
+            if (log_rotate() < 0) {
+                log_append_bytes(buf + written, remaining);
+                return;
+            }
+            continue;
+        }
+        size_t chunk = remaining;
+        if (chunk > LOG_ROTATE_SIZE) {
+            chunk = LOG_ROTATE_SIZE;
+            /* Keep complete lines when a caller supplies a huge entry. */
+            for (size_t i = chunk; i > 0; --i)
+                if (buf[written + i - 1] == '\n') { chunk = i; break; }
+        }
+        size_t count = log_append_bytes(buf + written, chunk);
+        written += count;
+        if (count < chunk) return;
+        if (g_log_size >= LOG_ROTATE_SIZE && log_rotate() < 0) {
+            log_append_bytes(buf + written, n - written);
+            return;
+        }
+    }
 }
 
 static void log_write(const char *buf, int n) {
@@ -300,7 +372,7 @@ void log_init(void) {
     if (log_open_active() < 0)
         log_warning("active open", errno);
     else
-        log_rotate();
+        log_rotate_full_active();
     pthread_mutex_unlock(&g_log_mutex);
 }
 
