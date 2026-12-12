@@ -14,18 +14,23 @@
 #include <unistd.h>
 
 static char test_log_path[1024];
-static int fail_open, fail_link, fail_mkdir, fail_write, partial_write, interrupt_write;
+static int fail_open, fail_archive_open, fail_temp_open, fail_mkdir, fail_write;
+static int fail_archive_write, fail_rename, partial_write, interrupt_write;
+static int partial_copy, interrupt_copy, archive_fd_for_test = -1;
 static int test_open(const char *path, int flags, ...);
-static int test_link(const char *old_path, const char *new_path);
+static int test_rename(const char *old_path, const char *new_path);
+static int __attribute__((unused)) test_link(const char *old_path, const char *new_path);
 static int test_mkdir(const char *path, mode_t mode);
 static ssize_t test_write(int fd, const void *buf, size_t size);
 #define LOG_PATH test_log_path
 #define open test_open
+#define rename test_rename
 #define link test_link
 #define mkdir test_mkdir
 #define write test_write
 #include "../src/log.c"
 #undef open
+#undef rename
 #undef link
 #undef mkdir
 #undef write
@@ -43,17 +48,41 @@ static int test_open(const char *path, int flags, ...) {
         errno = EACCES;
         return -1;
     }
-    return open(path, flags, mode);
+    if (fail_archive_open && strstr(path, "/logs/log-") && (flags & O_EXCL)) {
+        fail_archive_open--;
+        errno = EACCES;
+        return -1;
+    }
+    if (fail_temp_open && strstr(path, ".rotation-tmp") && (flags & O_EXCL)) {
+        fail_temp_open--;
+        errno = EACCES;
+        return -1;
+    }
+    int fd = open(path, flags, mode);
+    if (fd >= 0 && strstr(path, "/logs/log-") && (flags & O_EXCL))
+        archive_fd_for_test = fd;
+    return fd;
 }
+/* PS5 may reject hard links even when ordinary files and directories work.
+ * Any accidental reintroduction of link() must fail this regression. */
 static int test_link(const char *old_path, const char *new_path) {
-    if (fail_link) { fail_link--; errno = EACCES; return -1; }
-    return link(old_path, new_path);
+    (void)old_path; (void)new_path;
+    abort();
+}
+static int test_rename(const char *old_path, const char *new_path) {
+    if (fail_rename) { fail_rename--; errno = EACCES; return -1; }
+    return rename(old_path, new_path);
 }
 static int test_mkdir(const char *path, mode_t mode) {
     if (fail_mkdir) { fail_mkdir--; errno = EACCES; return -1; }
     return mkdir(path, mode);
 }
 static ssize_t test_write(int fd, const void *buf, size_t size) {
+    if (fd == archive_fd_for_test) {
+        if (interrupt_copy) { interrupt_copy--; errno = EINTR; return -1; }
+        if (fail_archive_write) { fail_archive_write--; errno = EIO; return -1; }
+        if (partial_copy && size > 1) { partial_copy--; size = 1; }
+    }
     if (fd == g_log_fd) {
         if (interrupt_write) { interrupt_write--; errno = EINTR; return -1; }
         if (fail_write) { fail_write--; errno = EIO; return -1; }
@@ -82,10 +111,12 @@ static void reset(const char *base) {
     if (g_log_fd >= 0) close(g_log_fd);
     g_log_fd = -1;
     g_log_size = 0;
-    g_active_missing = 0;
+    g_rotation_warning_reported = 0;
     g_last_message[0] = 0;
     g_repeat_count = 0;
-    fail_open = fail_link = fail_mkdir = fail_write = partial_write = interrupt_write = 0;
+    fail_open = fail_archive_open = fail_temp_open = fail_mkdir = fail_write = 0;
+    fail_archive_write = fail_rename = partial_write = interrupt_write = 0;
+    partial_copy = interrupt_copy = 0; archive_fd_for_test = -1;
     path(test_log_path, sizeof(test_log_path), base, "log.txt");
 }
 static void fill_active(size_t length) {
@@ -158,17 +189,40 @@ static void test_failures_and_recovery(void) {
     fill_active(LOG_ROTATE_SIZE);
     fail_mkdir = 1; log_init();
     assert(exists(base, "log.txt") && !exists(base, "logs/log-1.txt"));
-    fail_link = 1; garlic_log("link failure\n");
+    int warning_pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, warning_pair) == 0);
+    g_clients[0] = warning_pair[0];
+    g_rotation_warning_reported = 0;
+    fail_archive_open = 1; garlic_log("archive open failure\n");
+    assert(fail_archive_open == 0);
+    char warning_stream[256] = {0};
+    ssize_t warning_count = read(warning_pair[1], warning_stream, sizeof(warning_stream));
+    assert(warning_count > 0 && strstr(warning_stream, "Warning: log rotation archive creation"));
+    close(warning_pair[0]); close(warning_pair[1]); g_clients[0] = -1;
     assert(exists(base, "log.txt") && !exists(base, "logs/log-1.txt"));
-    fail_open = 1; garlic_log("reopen failure\n");
-    assert(exists(base, "logs/log-1.txt") && !exists(base, "log.txt"));
+    fail_archive_write = 1; garlic_log("archive copy failure\n");
+    assert(fail_archive_write == 0);
+    assert(exists(base, "log.txt") && !exists(base, "logs/log-1.txt"));
+    fail_temp_open = 1; garlic_log("temporary open failure\n");
+    assert(fail_temp_open == 0);
+    assert(exists(base, "log.txt") && !exists(base, "logs/log-1.txt"));
+    fail_rename = 1; garlic_log("rename failure\n");
+    assert(fail_rename == 0);
+    assert(exists(base, "log.txt") && !exists(base, "logs/log-1.txt"));
     garlic_log("recovered\n");
-    assert(exists(base, "log.txt"));
+    assert(exists(base, "log.txt") && exists(base, "logs/log-1.txt"));
+    size_t length; char *data;
+    char archive[1024]; path(archive, sizeof(archive), base, "logs/log-1.txt");
+    data = read_all(archive, &length);
+    assert(strstr(data + LOG_ROTATE_SIZE, "archive open failure\n") &&
+           strstr(data + LOG_ROTATE_SIZE, "rename failure\n") &&
+           strstr(data + LOG_ROTATE_SIZE, "Warning: log rotation"));
+    free(data);
     reset(base);
     fail_open = 1; log_init();
     assert(g_log_fd < 0);
     garlic_log("after open failure\n");
-    size_t length; char *data = read_all(test_log_path, &length);
+    data = read_all(test_log_path, &length);
     assert(strstr(data, "after open failure\n")); free(data);
     fail_write = 1; garlic_log("write fails\n");
     garlic_log("after write failure\n");
@@ -176,6 +230,7 @@ static void test_failures_and_recovery(void) {
     assert(!strstr(data, "write fails\n") && strstr(data, "after write failure\n")); free(data);
     finish_case(base);
 }
+
 static void test_stream_repeat_and_short_writes(void) {
     char base[1024]; case_dir(base);
     fill_active(LOG_ROTATE_SIZE - 6);
@@ -183,6 +238,7 @@ static void test_stream_repeat_and_short_writes(void) {
     int pair[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
     g_clients[0] = pair[0];
     partial_write = 1; interrupt_write = 1;
+    partial_copy = 1; interrupt_copy = 1;
     garlic_log("record\n");
     garlic_log("repeat\n"); garlic_log("repeat\n"); garlic_log("repeat\n");
     log_flush();

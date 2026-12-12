@@ -27,8 +27,7 @@
 
 static int g_log_fd = -1;
 static off_t g_log_size = 0;
-/* The archive is still writable if reopening the active path fails. */
-static int g_active_missing = 0;
+static int g_rotation_warning_reported = 0;
 /* garlic_log() runs before log_init() during savedata_init(). */
 static int g_clients[LOG_MAX_CLIENTS] = {-1, -1, -1, -1, -1, -1, -1, -1};
 static char g_last_message[4096];
@@ -54,7 +53,6 @@ static int log_open_active(void) {
     if (g_log_fd >= 0) close(g_log_fd);
     g_log_fd = fd;
     g_log_size = st.st_size;
-    g_active_missing = 0;
     return 0;
 }
 
@@ -105,51 +103,160 @@ static int log_next_archive(const char *dir, unsigned long long *next) {
     return 0;
 }
 
+/* Report a rotation failure through every live output without calling
+ * garlic_log() or attempting another rotation while the mutex is held. */
+static void log_rotation_warning(const char *operation, int error) {
+    if (g_rotation_warning_reported) return;
+    g_rotation_warning_reported = 1;
+    char message[160];
+    int length = snprintf(message, sizeof(message),
+                          "[Garlic] Warning: log rotation %s failed (errno %d)\n",
+                          operation, error);
+    if (length <= 0 || length >= (int)sizeof(message)) return;
+    fwrite(message, 1, (size_t)length, stdout);
+    if (g_log_fd >= 0) {
+        size_t done = 0;
+        while (done < (size_t)length) {
+            ssize_t count = write(g_log_fd, message + done, (size_t)length - done);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) break;
+            done += (size_t)count;
+            g_log_size += count;
+        }
+    }
+    for (int i = 0; i < LOG_MAX_CLIENTS; ++i) {
+        if (g_clients[i] < 0) continue;
+        if (send(g_clients[i], message, length, MSG_DONTWAIT) < 0) {
+            close(g_clients[i]);
+            g_clients[i] = -1;
+        }
+    }
+}
+
+static int log_copy_archive(int archive_fd) {
+    int source = open(LOG_PATH, O_RDONLY);
+    if (source < 0) return -1;
+    struct stat source_stat;
+    if (fstat(source, &source_stat) < 0) {
+        int error = errno;
+        close(source);
+        errno = error;
+        return -1;
+    }
+    char buffer[16384];
+    off_t copied = 0;
+    int result = 0;
+    for (;;) {
+        ssize_t count = read(source, buffer, sizeof(buffer));
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) { result = -1; break; }
+        if (count == 0) break;
+        size_t done = 0;
+        while (done < (size_t)count) {
+            ssize_t written = write(archive_fd, buffer + done,
+                                    (size_t)count - done);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) {
+                if (written == 0) errno = EIO;
+                result = -1;
+                break;
+            }
+            done += (size_t)written;
+            copied += written;
+        }
+        if (result < 0) break;
+    }
+    if (result == 0 && copied != source_stat.st_size) {
+        errno = EIO;
+        result = -1;
+    }
+    int error = errno;
+    if (close(source) < 0 && result == 0) { result = -1; error = errno; }
+    errno = error;
+    return result;
+}
+
 static void log_rotate(void) {
-    if (g_log_fd < 0 || g_active_missing || g_log_size < LOG_ROTATE_SIZE) return;
+    if (g_log_fd < 0 || g_log_size < LOG_ROTATE_SIZE) return;
     char dir[LOG_PATH_SIZE], archive[LOG_PATH_SIZE];
     if (log_archive_dir(dir, sizeof(dir)) < 0) {
-        log_warning("archive directory", errno);
+        log_rotation_warning("archive directory", errno);
         return;
     }
     unsigned long long number;
     if (log_next_archive(dir, &number) < 0) {
-        log_warning("archive listing", errno);
+        log_rotation_warning("archive listing", errno);
         return;
     }
+    int archive_fd;
     for (;;) {
         int n = snprintf(archive, sizeof(archive), "%s/log-%llu.txt", dir, number);
         if (n < 0 || (size_t)n >= sizeof(archive)) {
-            log_warning("archive path", ENAMETOOLONG);
+            log_rotation_warning("archive path", ENAMETOOLONG);
             return;
         }
-        /* link() fails with EEXIST instead of replacing an earlier archive. */
-        if (link(LOG_PATH, archive) == 0) break;
+        /* Exclusive creation preserves existing archives, including races. */
+        archive_fd = open(archive, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (archive_fd >= 0) break;
         if (errno != EEXIST || number == ULLONG_MAX) {
-            log_warning("archive creation", errno);
+            log_rotation_warning("archive creation", errno);
             return;
         }
         number++;
     }
-    if (unlink(LOG_PATH) < 0) {
+    if (log_copy_archive(archive_fd) < 0) {
         int error = errno;
+        close(archive_fd);
         if (unlink(archive) < 0) log_warning("archive rollback", errno);
-        log_warning("active unlink", error);
+        log_rotation_warning("archive copy", error);
         return;
     }
-    g_active_missing = 1;
-    if (log_open_active() < 0)
-        log_warning("active reopen (continuing in archive)", errno);
+    int sync_result = fsync(archive_fd);
+    int sync_error = errno;
+    int close_result = close(archive_fd);
+    if (sync_result < 0 || close_result < 0) {
+        int error = sync_result < 0 ? sync_error : errno;
+        if (unlink(archive) < 0) log_warning("archive rollback", errno);
+        log_rotation_warning("archive sync", error);
+        return;
+    }
+    /* Prepare the new active inode before replacing the old path. A failed
+     * rename leaves the old active file in place and rolls back the copy. */
+    char temporary[LOG_PATH_SIZE];
+    int n = snprintf(temporary, sizeof(temporary), "%s.rotation-tmp", LOG_PATH);
+    if (n < 0 || (size_t)n >= sizeof(temporary)) {
+        if (unlink(archive) < 0) log_warning("archive rollback", errno);
+        log_rotation_warning("temporary path", ENAMETOOLONG);
+        return;
+    }
+    int new_fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_APPEND, 0644);
+    if (new_fd < 0) {
+        int error = errno;
+        if (unlink(archive) < 0) log_warning("archive rollback", errno);
+        log_rotation_warning("active preparation", error);
+        return;
+    }
+    if (rename(temporary, LOG_PATH) < 0) {
+        int error = errno;
+        close(new_fd);
+        if (unlink(temporary) < 0) log_warning("temporary rollback", errno);
+        if (unlink(archive) < 0) log_warning("archive rollback", errno);
+        log_rotation_warning("active replacement", error);
+        return;
+    }
+    close(g_log_fd);
+    g_log_fd = new_fd;
+    g_log_size = 0;
+    g_rotation_warning_reported = 0;
 }
 
 static void log_write_file(const char *buf, size_t n) {
-    if (g_log_fd < 0 || g_active_missing) {
+    if (g_log_fd < 0) {
         if (log_open_active() < 0) {
             log_warning("active open", errno);
-            if (g_log_fd < 0) return;
-        } else {
-            log_rotate(); /* An oversized active file may predate this process. */
+            return;
         }
+        log_rotate(); /* An oversized active file may predate this process. */
     }
     if (g_log_fd < 0) return;
     size_t written = 0;
