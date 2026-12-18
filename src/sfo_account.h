@@ -20,7 +20,7 @@ static int sfo_account_from_hex(const char *hex, uint8_t bytes[8]) {
         else return -1;
         value = (value << 4) | digit;
     }
-    for (int i = 0; i < 8; i++) bytes[i] = (uint8_t)(value >> (i * 8));
+    for (int i = 0; i < 8; i++) bytes[i] = (uint8_t)(value >> ((7 - i) * 8));
     return 0;
 }
 
