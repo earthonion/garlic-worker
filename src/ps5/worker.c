@@ -1447,19 +1447,20 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
         worker_log(cfg, job_id, "INFO", "PS5PARAM: restored original encrypted blob for zeroed param.sfo");
     } else if (has_chives) {
         unlink(saved_sidecar);
-        if (!enc_sfo_len && original_geometry.has_fs_ext && !original_geometry.fs_ext) {
-            worker_log(cfg, job_id, "INFO",
-                       "Physical container has no param.sfo; preserving its original layout");
-        } else {
-            int wr = enc_sfo_len ? finalize_ps5_sfo(img_path, enc_sfo, enc_sfo_len, 1) : -1;
-            if (wr < 0) {
-                unlink(img_path);
-                worker_logf(cfg, job_id, "ERROR", "%s",
-                            ps5param_error()[0] ? ps5param_error() : "Cannot read complete final PS5 param.sfo; output was not published");
-                return -1;
-            }
-            worker_logf(cfg, job_id, "INFO", "Finalized real param.sfo (%u B) using chives.json geometry", enc_sfo_len);
+        if (!enc_sfo_len) {
+            unlink(img_path);
+            worker_log(cfg, job_id, "ERROR",
+                       "Physical container has no recoverable param.sfo; output withheld");
+            return -1;
         }
+        int wr = finalize_ps5_sfo(img_path, enc_sfo, enc_sfo_len, 1);
+        if (wr < 0) {
+            unlink(img_path);
+            worker_logf(cfg, job_id, "ERROR", "%s",
+                        ps5param_error()[0] ? ps5param_error() : "Cannot read complete final PS5 param.sfo; output was not published");
+            return -1;
+        }
+        worker_logf(cfg, job_id, "INFO", "Finalized real param.sfo (%u B) using chives.json geometry", enc_sfo_len);
     } else if (!use_original && upload_zero_sfo) {
         unlink(saved_sidecar);
         if (!enc_sfo_len ||
