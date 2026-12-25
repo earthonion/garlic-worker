@@ -15,10 +15,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm-18 llvm-18-dev clang-18 lld-18 xxd unzip wget git
-      - name: Download PS5 SDK
+      - name: Build PS5 SDK from source
         run: |
-          wget -q https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
-          unzip -q ps5-payload-sdk.zip -d ps5-sdk
+          git clone https://github.com/ps5-payload-dev/sdk.git ps5-sdk-src
+          git -C ps5-sdk-src checkout --detach dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+          make -C ps5-sdk-src DESTDIR="$PWD/ps5-sdk/ps5-payload-sdk" install
       - name: Build PS4 SDK with firmware 13.52 support
         run: |
           # SDK v0.9 release lacks the explicit 13.52 offsets.
