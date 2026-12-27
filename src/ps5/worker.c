@@ -174,6 +174,35 @@ static int patch_sfo_account_bytes(uint8_t *sfo, size_t size, const uint8_t acco
     return -1;
 }
 
+static int patch_sfo_blocks(uint8_t *sfo, size_t size, const char *field, uint32_t blocks) {
+    if (!sfo || size < 20 || memcmp(sfo, "\0PSF", 4)) return -1;
+    uint32_t keys, data, count;
+    memcpy(&keys, sfo + 8, 4);
+    memcpy(&data, sfo + 12, 4);
+    memcpy(&count, sfo + 16, 4);
+    if (count > (size - 20) / 16 || keys < 20 + count * 16 || keys >= data || data > size)
+        return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *entry = sfo + 20 + i * 16;
+        uint16_t key;
+        uint32_t length, offset;
+        memcpy(&key, entry, 2);
+        memcpy(&length, entry + 4, 4);
+        memcpy(&offset, entry + 12, 4);
+        uint64_t key_pos = (uint64_t)keys + key;
+        uint64_t value_pos = (uint64_t)data + offset;
+        if (key_pos >= data || value_pos > size || length > size - value_pos) return -1;
+        size_t name_size = strlen(field) + 1;
+        if (name_size > data - key_pos || memcmp(sfo + key_pos, field, name_size))
+            continue;
+        if (length < 8 || value_pos > size || 8 > size - value_pos) return -1;
+        uint64_t value = blocks;
+        memcpy(sfo + value_pos, &value, sizeof(value));
+        return 0;
+    }
+    return -1;
+}
+
 /* ── Transport mode (0=HTTP, 1=TCP) ────────────────────────────── */
 
 static _Thread_local int g_transport_mode = 0;
@@ -974,6 +1003,27 @@ static int verify_physical_sfo(const char *image_path, const uint8_t *key,
     return 0;
 }
 
+static uint64_t pfs_payload_blocks(const char *base, uint32_t block_size) {
+    DIR *dir = opendir(base);
+    if (!dir) return 0;
+    uint64_t blocks = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir))) {
+        if (ent->d_name[0] == '.' || is_ps5_sidecar(ent->d_name)) continue;
+        char path[MAX_PATH_LEN];
+        snprintf(path, sizeof(path), "%s/%s", base, ent->d_name);
+        struct stat st;
+        if (stat(path, &st) < 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            blocks += pfs_payload_blocks(path, block_size);
+        } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
+            blocks += ((uint64_t)st.st_size + block_size - 1) / block_size;
+        }
+    }
+    closedir(dir);
+    return blocks;
+}
+
 static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
                                   const char *params, const char *work_dir,
                                   int is_ps4_job, int files_staged,
@@ -1290,6 +1340,23 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
     int use_original = !original_geometry.fs_ext && (!has_chives || physical_sfo) && !is_ps4_job &&
         has_original_key && original_size > 0 && stat(original_image, &original_st) == 0 &&
         (uint64_t)original_st.st_size == original_size;
+    uint32_t expanded_data_blocks = 0;
+    if (has_chives && original_geometry.fs_ext) {
+        uint32_t current = (uint32_t)(original_geometry.block_count - original_geometry.fs_ext);
+        uint64_t required = pfs_payload_blocks(files_dir, original_geometry.block_size_bytes) + 32;
+        worker_logf(cfg, job_id, "INFO", "PFS capacity check: current=%u required=%llu blocks",
+                    current, (unsigned long long)required);
+        if (required > current) {
+            expanded_data_blocks = ((uint32_t)required + 15) & ~15U;
+            original_geometry.fs_ext = expanded_data_blocks;
+            original_geometry.block_count = (uint64_t)expanded_data_blocks + original_geometry.fs_ext;
+            original_geometry.original_image_size_bytes =
+                original_geometry.block_count * original_geometry.block_size_bytes;
+            data_size = original_geometry.original_image_size_bytes;
+            worker_logf(cfg, job_id, "INFO", "Expanding PFS data area from %u to %u blocks for payload",
+                        current, expanded_data_blocks);
+        }
+    }
 
     if (use_original) {
         worker_log(cfg, job_id, "INFO", "Reusing original PS5 PFS image...");
@@ -1423,6 +1490,13 @@ static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
             if (rn > 0 && sfo_bytes_valid(enc_sfo, (size_t)rn))
                 enc_sfo_len = (uint32_t)rn;
         }
+    }
+    if (expanded_data_blocks && enc_sfo_len &&
+        (patch_sfo_blocks(enc_sfo, enc_sfo_len, "SAVEDATA_BLOCKS", expanded_data_blocks) < 0 ||
+         patch_sfo_blocks(enc_sfo, enc_sfo_len, "SYSTEM_BLOCKS", expanded_data_blocks) < 0)) {
+        worker_log(cfg, job_id, "ERROR", "Failed to update SFO block counts for expanded PFS");
+        save_unmount();
+        return -1;
     }
 
     if (save_unmount() < 0) {
