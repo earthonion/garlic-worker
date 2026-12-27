@@ -1024,6 +1024,28 @@ static uint64_t pfs_payload_blocks(const char *base, uint32_t block_size) {
     return blocks;
 }
 
+static void select_nested_dec_input(char *files_dir, size_t capacity) {
+    char candidate[MAX_PATH_LEN];
+    struct stat st;
+    snprintf(candidate, sizeof(candidate), "%s/dec", files_dir);
+    if (stat(candidate, &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(files_dir, capacity, "%s", candidate);
+        return;
+    }
+    DIR *root = opendir(files_dir);
+    if (!root) return;
+    struct dirent *ent;
+    while ((ent = readdir(root))) {
+        if (ent->d_name[0] == '.') continue;
+        snprintf(candidate, sizeof(candidate), "%s/%s/dec", files_dir, ent->d_name);
+        if (stat(candidate, &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(files_dir, capacity, "%s", candidate);
+            break;
+        }
+    }
+    closedir(root);
+}
+
 static int process_encrypt_single(worker_config_t *cfg, const char *job_id,
                                   const char *params, const char *work_dir,
                                   int is_ps4_job, int files_staged,
@@ -1043,6 +1065,7 @@ static int process_encrypt_multi(worker_config_t *cfg, const char *job_id,
     char result_dir[MAX_PATH_LEN];
     snprintf(result_dir, sizeof(result_dir), "%s/result", work_dir);
     mkdir(result_dir, 0777);
+    select_nested_dec_input(files_dir, sizeof(files_dir));
 
     DIR *root = opendir(files_dir);
     if (!root) {
