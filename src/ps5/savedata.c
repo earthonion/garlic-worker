@@ -90,7 +90,11 @@ int detect_is_ps4(const char *image_path) {
  * Both decrypted via /dev/pfsmgr ioctl 0xc0845302.
  */
 int save_mount(const char *save_path) {
-    if (g_mounted) save_unmount();
+    if (g_mounted && save_unmount() < 0) {
+        garlic_log("[Garlic] Refusing new mount: previous worker=%d mount=%s handle=%d remains active\n",
+                   g_worker_index, GARLIC_MOUNT_POINT, g_mount_handle);
+        return -1;
+    }
 
     kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
 
@@ -282,10 +286,12 @@ int save_unmount(void) {
     UmountOpt uopt;
     memset(&uopt, 0, sizeof(uopt));
     sceFsInitUmountSaveDataOpt(&uopt);
+    errno = 0;
     int ret = sceFsUmountSaveData(&uopt, GARLIC_MOUNT_POINT, g_mount_handle, 0);
+    int native_errno = errno;
     if (ret < 0) {
-        garlic_log("[Garlic] Unmount failed (0x%x, errno=%d, handle=%d)\n",
-                   ret, errno, g_mount_handle);
+        garlic_log("[Garlic] Unmount failed worker=%d mount=%s handle=%d rc=0x%x errno=%d\n",
+                   g_worker_index, GARLIC_MOUNT_POINT, g_mount_handle, ret, native_errno);
         return ret;
     }
     sync();
@@ -634,7 +640,11 @@ const char *save_get_mount_point(void) { return GARLIC_MOUNT_POINT; }
 /* ── Periodic cleanup ──────────────────────────────────────────── */
 void save_periodic_cleanup(void) {
     /* Force unmount in case kernel state is stale */
-    if (g_mounted) save_unmount();
+    if (g_mounted && save_unmount() < 0) {
+        garlic_log("[Garlic] Periodic cleanup deferred: worker=%d mount=%s handle=%d remains active\n",
+                   g_worker_index, GARLIC_MOUNT_POINT, g_mount_handle);
+        return;
+    }
 
     UmountOpt u0;
     memset(&u0, 0, sizeof(u0));
@@ -644,16 +654,18 @@ void save_periodic_cleanup(void) {
     g_mount_handle = -1;
 
     /* Clean up only this worker's temporary files. */
-    char copy_prefix[16], work_prefix[24];
+    char copy_prefix[16], work_prefix[24], sample_prefix[24];
     snprintf(copy_prefix, sizeof(copy_prefix), "%d-", g_worker_index);
     snprintf(work_prefix, sizeof(work_prefix), "_work_%d_", g_worker_index);
+    snprintf(sample_prefix, sizeof(sample_prefix), "_sample_%d_", g_worker_index);
     DIR *d = opendir("/data/save_files");
     if (d) {
         struct dirent *ent;
         while ((ent = readdir(d))) {
             if (ent->d_name[0] == '.') continue;
             if (strncmp(ent->d_name, copy_prefix, strlen(copy_prefix)) != 0 &&
-                strncmp(ent->d_name, work_prefix, strlen(work_prefix)) != 0) continue;
+                strncmp(ent->d_name, work_prefix, strlen(work_prefix)) != 0 &&
+                strncmp(ent->d_name, sample_prefix, strlen(sample_prefix)) != 0) continue;
             char fp[MAX_PATH_LEN];
             snprintf(fp, sizeof(fp), "/data/save_files/%s", ent->d_name);
             unlink(fp);
