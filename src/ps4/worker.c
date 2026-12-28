@@ -177,40 +177,8 @@ static int worker_download_files(worker_config_t *cfg, const char *job_id,
     snprintf(zip_path, sizeof(zip_path), "%s/files.zip", work_dir);
 
     if (g_transport_mode == 1 && g_tcp) {
-        /* TCP: request files over persistent connection */
-        char req[256];
-        snprintf(req, sizeof(req), "{\"type\":\"file_request\",\"job_id\":\"%s\"}", job_id);
-        if (tcp_send_msg(g_tcp, req) < 0) {
-            garlic_log("[TCP] Failed to send file_request\n");
+        if (tcp_request_file(g_tcp, job_id, zip_path) < 0)
             return -1;
-        }
-
-        /* Receive file_data response with size */
-        char resp_buf[4096];
-        if (tcp_recv_msg(g_tcp, resp_buf, sizeof(resp_buf)) < 0) {
-            garlic_log("[TCP] Failed to receive file_data header\n");
-            return -1;
-        }
-
-        int64_t file_size = 0;
-        json_get_int64(resp_buf, "size", &file_size);
-        if (file_size <= 0) {
-            garlic_log("[TCP] Server sent empty file (size=%lld)\n", (long long)file_size);
-            return -1;
-        }
-
-        int fd = open(zip_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-        if (fd < 0) {
-            garlic_log("[TCP] Failed to create %s\n", zip_path);
-            return -1;
-        }
-        if (tcp_recv_to_file(g_tcp, fd, file_size) < 0) {
-            close(fd);
-            garlic_log("[TCP] Failed to receive file data\n");
-            return -1;
-        }
-        close(fd);
-        garlic_log("[TCP] Downloaded %lld bytes\n", (long long)file_size);
     } else {
         /* HTTP: download via GET */
         char url[MAX_PATH_LEN];
